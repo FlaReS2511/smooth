@@ -56,6 +56,7 @@ pub mod g {
     pub const NIGHT: char = '\u{F08C}';
     pub const TIMER: char = '\u{E916}';
     pub const CLOCK: char = '\u{E823}';
+    pub const HISTORY: char = '\u{E81C}';
     pub const CPU: char = '\u{E950}';
     pub const MEMORY: char = '\u{EEA0}';
     pub const DISK: char = '\u{EDA2}';
@@ -252,6 +253,8 @@ pub struct Out {
     pub marquee: Option<(Rect, String, TextStyle)>,
     /// The mark of Claude, and what goes on.
     pub spark: Option<(Rect, Mood)>,
+    /// A ring that turns while something goes on.
+    pub turn: Option<(Rect, Color)>,
     /// A line that changes now and then, as the words of a song do: each gives way to the next.
     pub verse: Option<(Rect, String, TextStyle)>,
     /// A light of this colour passes over that line, again and again.
@@ -260,6 +263,8 @@ pub struct Out {
     pub centre: Option<Rect>,
     /// Where begins what was not there before: the rest of a line, and all below it.
     pub tail: Option<Rect>,
+    /// What lies over the scrolled part for a while. Its places are among the spots.
+    pub cover: Option<Rect>,
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
 }
@@ -271,11 +276,12 @@ impl Out {
         self.sprites.iter_mut().for_each(|s| flip(&mut s.r));
         self.thumbs.iter_mut().for_each(|t| flip(&mut t.1));
         self.edits.iter_mut().for_each(|e| flip(&mut e.1));
-        self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
+        self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.cover).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
         self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
         self.wave.iter_mut().for_each(|w| flip(&mut w.0));
         self.cells.iter_mut().for_each(|c| flip(&mut c.0));
         self.spark.iter_mut().for_each(|s| flip(&mut s.0));
+        self.turn.iter_mut().for_each(|t| flip(&mut t.0));
         self.marquee.iter_mut().chain(&mut self.verse).for_each(|t| flip(&mut t.0));
     }
 }

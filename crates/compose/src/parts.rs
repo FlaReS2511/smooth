@@ -288,6 +288,32 @@ impl Film {
     }
 }
 
+/// A picture that turns around its middle, once in that time.
+pub struct Turning {
+    pub visual: SpriteVisual,
+    _picture: Layer,
+}
+impl Turning {
+    /// `time`: nothing stands still.
+    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, time: Option<Duration>, draw: impl FnOnce(&mut Painter)) -> Result<Turning> {
+        let c = &gfx.compositor;
+        let l = gfx.layer()?;
+        l.paint(r.w / scale, r.h / scale, scale, draw)?;
+        l.visual.SetSize(v2(r.w, r.h))?;
+        l.visual.SetOffset(v3(r.x, r.y))?;
+        l.visual.SetCenterPoint(v3(r.w / 2.0, r.h / 2.0))?;
+        if let Some(time) = time {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrame(0.0, 0.0)?;
+            a.InsertKeyFrameWithEasingFunction(1.0, 360.0, &c.CreateLinearEasingFunction()?)?;
+            a.SetDuration(span(time))?;
+            a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+            l.visual.StartAnimation(h!("RotationAngleInDegrees"), &a)?;
+        }
+        Ok(Turning { visual: l.visual.clone(), _picture: l })
+    }
+}
+
 /// One line of text that gives way to the next: the old one rises and fades while the new one comes up into its place.
 pub struct Verse {
     pub visual: ContainerVisual,

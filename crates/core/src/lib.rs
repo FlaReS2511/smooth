@@ -7,6 +7,7 @@ pub mod bluetooth;
 pub mod bubble;
 pub mod calc;
 pub mod calendars;
+pub mod change;
 pub mod chat;
 pub mod codes;
 pub mod config;
@@ -26,9 +27,11 @@ pub mod ics;
 pub mod jumps;
 pub mod keyboard;
 pub mod layout;
+pub mod letter;
 pub mod looks;
 pub mod lyrics;
 pub mod night;
+pub mod prose;
 pub mod qr;
 pub mod quickadd;
 pub mod release;
@@ -44,6 +47,7 @@ pub mod toast;
 pub mod tray_menu;
 pub mod usage;
 pub mod wheel;
+pub mod worklist;
 
 pub use smooth_shapes::{color, geom, rect, Rect};
 

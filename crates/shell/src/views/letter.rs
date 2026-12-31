@@ -1,0 +1,194 @@
+//! Around the field of the chat: what goes along with a question, what waits for its turn, and the earlier conversations.
+use crate::letter::Carry;
+use crate::state::*;
+use crate::ui::*;
+use smooth_core::i18n::plural;
+use smooth_core::letter::{Extra, Waiting};
+use smooth_core::{rect, Rect};
+
+const CHIP: f32 = 38.0;
+const WAIT: f32 = 32.0;
+const GAP: f32 = 6.0;
+const ROW: f32 = 54.0;
+/// The height of a name below the words of the user, and how far below them the first one is.
+const NAME: f32 = 20.0;
+const BELOW: f32 = 4.0;
+pub const EARLIER: &str = "Earlier chats";
+
+fn per(st: &State) -> usize {
+    if st.docked() {
+        4
+    } else {
+        3
+    }
+}
+/// How many rows there are.
+pub fn rows(st: &State) -> usize {
+    st.letter.with.len().div_ceil(per(st)) + st.chat.now.waiting.len()
+}
+/// Above the field, from the bottom of `a` upwards.
+pub fn above(ui: &mut Ui, a: &mut Rect) {
+    let st = ui.st;
+    let with = &st.letter.with;
+    if !with.is_empty() {
+        let per = per(st);
+        for row in with.chunks(per).rev() {
+            let mut r = a.cut_bottom(CHIP);
+            let w = (r.w - GAP * (per - 1) as f32) / per as f32;
+            for c in row {
+                chip(ui, r.cut_left(w), c);
+                r.cut_left(GAP);
+            }
+            a.cut_bottom(GAP);
+        }
+    }
+    for w in st.chat.now.waiting.iter().rev() {
+        waiting(ui, a.cut_bottom(WAIT), w);
+        a.cut_bottom(GAP);
+    }
+}
+fn glyph(e: &Extra) -> char {
+    match e {
+        Extra::File(_) => g::FILE,
+        Extra::Picture { .. } => g::PICTURE,
+    }
+}
+fn chip(ui: &mut Ui, r: Rect, carry: &Carry) {
+    let c = ui.c;
+    ui.plate(r, 11.0, c.well);
+    let mut a = r.inset(4.0, 4.0);
+    let face = a.cut_left(a.h);
+    match (&carry.face, &carry.what) {
+        (Some(b), _) => ui.p.image(b, face, 8.0, 1.0),
+        (None, Some(e)) => ui.p.icon(glyph(e), face, 14.0, c.dim),
+        (None, None) => ui.p.icon(g::MORE, face, 14.0, c.faint),
+    }
+    a.cut_left(6.0);
+    let x = a.cut_right(24.0);
+    let name = carry.what.as_ref().map_or("…", Extra::name);
+    ui.text(name, a, 12.0, 400, c.text);
+    ui.icon_button(x.center(24.0, 24.0), g::CLOSE, &format!("Leave out {name}"), Act::Unattach(carry.id));
+}
+/// One line of a question that has not been asked yet.
+fn waiting(ui: &mut Ui, r: Rect, w: &Waiting) {
+    let c = ui.c;
+    ui.plate(r, 11.0, c.well);
+    let mut a = r.inset(10.0, 0.0);
+    a.w += 6.0;
+    // One that is held stands still until it is sent.
+    ui.p.icon(if w.held { g::PAUSE } else { g::CLOCK }, a.cut_left(14.0), 12.0, c.faint);
+    a.cut_left(8.0);
+    ui.icon_button(a.cut_right(26.0).center(26.0, 26.0), g::CLOSE, "Don't ask this", Act::Unwait(w.id));
+    if w.held {
+        let label = if ui.st.chat.busy { "Ask this afterwards" } else { "Ask this now" };
+        ui.icon_button(a.cut_right(26.0).center(26.0, 26.0), g::UP, label, Act::Release(w.id));
+    }
+    let names = w.with.iter().map(|e| if e.lost() { format!("{} (gone)", e.name()) } else { e.name().into() });
+    let first = w.text.lines().next().filter(|l| !l.is_empty()).map(String::from);
+    ui.text(&first.into_iter().chain(names).collect::<Vec<_>>().join(" · "), a, 12.5, 400, c.dim);
+}
+pub fn names_height(with: &[String]) -> f32 {
+    if with.is_empty() {
+        0.0
+    } else {
+        BELOW + with.len() as f32 * NAME
+    }
+}
+/// The names of what went along, below the words of the user.
+pub fn names(ui: &Ui, with: &[String], mut r: Rect) {
+    r.cut_top(BELOW);
+    for name in with {
+        let mut a = r.cut_top(NAME);
+        ui.p.icon(if smooth_core::stash::is_picture(name) || !name.contains('.') { g::PICTURE } else { g::FILE }, a.cut_left(14.0), 12.0, ui.c.dim);
+        a.cut_left(6.0);
+        ui.text(name, a, 12.0, 400, ui.c.dim);
+    }
+}
+
+/// The earlier conversations, in place of the one that goes on.
+pub fn past(ui: &mut Ui, mut a: Rect, mut top: Rect) {
+    ui.icon_button(top.cut_left(32.0), g::BACK, "Back to the chat", Act::Past(false));
+    top.cut_left(6.0);
+    ui.text(EARLIER, top, 15.0, 600, ui.c.text);
+    let n = ui.st.chat.earlier().count();
+    if n == 0 {
+        return ui.empty(a, g::HISTORY, "Nothing here yet", "A new chat leaves the one before it here");
+    }
+    a.cut_bottom(4.0);
+    ui.out.body = Some((a, (n as f32 * ROW).max(a.h)));
+}
+pub fn past_body(ui: &mut Ui) {
+    let (st, c) = (ui.st, ui.c);
+    let mut a = ui.p.area();
+    // Begins at its top, wherever the conversation was.
+    ui.out.centre = Some(rect(-1.0, 0.0, a.w, 0.0));
+    for p in st.chat.earlier() {
+        let mut r = a.cut_top(ROW);
+        let hit = rect(r.x, r.y + 1.0, r.w, r.h - 2.0);
+        let title = p.title();
+        ui.spot(hit, title, 12.0, Act::Back(p.id));
+        r.cut_left(10.0);
+        r.cut_right(6.0);
+        let x = r.cut_right(30.0);
+        ui.icon_button(x.center(30.0, 30.0), g::DELETE, &format!("Delete {title}"), Act::Forgotten(p.id)).tip = Some("Delete".into());
+        r.cut_right(6.0);
+        let asked = p.talk.turns.iter().filter(|t| t.by == smooth_core::chat::By::User).count();
+        let mut sub = plural(asked as u64, "question", "questions");
+        // Older versions did not write down when.
+        if p.talk.at > 0 {
+            sub = format!("{} · {sub}", super::home::ago(st, p.talk.at));
+        }
+        let words = r.center(r.w, 38.0);
+        ui.text(title, rect(words.x, words.y, words.w, 20.0), 13.5, 400, c.text);
+        ui.text(&sub, rect(words.x, words.y + 20.0, words.w, 18.0), 12.0, 400, c.dim);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::{screen, state, Easel};
+    use crate::views::chat;
+    use smooth_core::chat::Said;
+
+    fn has(all: &[Spot], f: impl Fn(&Act) -> bool) -> bool {
+        all.iter().any(|s| f(&s.act))
+    }
+    #[test]
+    fn what_waits_can_be_taken_back() {
+        let (easel, mut st, ctx) = (Easel::new(), state(), screen(1080.0));
+        let see = |st: &State| easel.draw(st, ctx, chat::size(st, ctx), chat::draw).spots;
+        st.chat.ask("One");
+        for t in ["Two", "Three"] {
+            st.chat.wait(t, vec![Extra::File("a.rs".into())]);
+        }
+        st.letter.with.push(Carry { id: 7, what: None, face: None });
+        let all = see(&st);
+        assert!((1..3).all(|i| has(&all, |a| matches!(a, Act::Unwait(n) if *n == i))) && has(&all, |a| matches!(a, Act::Unattach(7))));
+        assert!(has(&all, |a| matches!(a, Act::ChatStop)) && has(&all, |a| matches!(a, Act::Submit(Field::Chat))));
+        assert!(!has(&all, |a| matches!(a, Act::Release(_))), "they go by themselves");
+        st.chat.hold();
+        st.chat.take(1, Said::End(None));
+        assert!(has(&see(&st), |a| matches!(a, Act::Release(1))));
+    }
+    #[test]
+    fn earlier_ones_are_listed_and_gone_back_to() {
+        let (easel, mut st, ctx) = (Easel::new(), state(), screen(1080.0));
+        let see = |st: &State| easel.draw(st, ctx, chat::size(st, ctx), chat::draw);
+        let opens = |st: &State| has(&see(st).spots, |a| matches!(a, Act::Past(true)));
+        assert!(!opens(&st));
+        st.chat.ask("One");
+        st.chat.take(1, Said::End(None));
+        st.chat.clear();
+        assert!(opens(&st));
+        st.letter.past = true;
+        let out = see(&st);
+        assert!(has(&out.spots, |a| matches!(a, Act::Past(false))) && !has(&out.spots, |a| matches!(a, Act::Submit(_) | Act::Field(_))));
+        let (a, whole) = out.body.unwrap();
+        let list = easel.draw(&st, ctx, (a.w, whole), chat::body).spots;
+        assert!(has(&list, |a| matches!(a, Act::Back(1))) && has(&list, |a| matches!(a, Act::Forgotten(1))));
+        st.letter.past = false;
+        st.chat.ask("Two");
+        assert!(!opens(&st), "nothing changes under it");
+    }
+}

@@ -4,6 +4,7 @@ use crate::app::{App, Tick};
 use crate::drop::{self, Does, Hint, Load};
 use crate::jobs::Msg;
 use crate::layout::GAP;
+use crate::letter::Source;
 use crate::overlay::{in_the_middle, Cargo, Panel, Side, Slot};
 use crate::state::*;
 use crate::surface::{DragIcon, Place, Poke, Pull};
@@ -101,6 +102,8 @@ enum Goal {
     Pin(Option<String>),
     Open(String),
     Bin,
+    /// Along with a question to Claude.
+    Chat,
 }
 
 /// A finger, and what it came down on.
@@ -1299,7 +1302,8 @@ impl App {
         let s = self.screens[n].surface(slot)?;
         let (r, (w, h)) = s.page.out.cells?;
         let (x, y) = (x - s.rect.x, y - s.rect.y);
-        (far || r.contains(x, y)).then_some(((x - r.x) / w, (y - r.y) / h))
+        let covered = s.page.out.cover.is_some_and(|c| c.contains(x, y));
+        (far || r.contains(x, y) && !covered).then_some(((x - r.x) / w, (y - r.y) / h))
     }
     fn choose_cells(&mut self, n: usize, slot: Slot, x: f32, y: f32, begin: bool) -> bool {
         let Some(((x, y), t)) = self.cell_at(n, slot, x, y, !begin).zip(self.st.term.as_ref()) else { return false };
@@ -1309,7 +1313,7 @@ impl App {
     }
     /// Whether what is typed goes to the shell.
     fn at_the_shell(&self) -> bool {
-        self.shown.menu.is_none() && self.st.field.is_none() && self.st.term.is_some() && self.panel().is_some_and(|w| self.has_shell(w))
+        self.shown.menu.is_none() && self.st.field.is_none() && self.st.term.is_some() && !(self.st.letter.past && self.panel() == Some(&What::Chat)) && self.panel().is_some_and(|w| self.has_shell(w))
     }
     fn shell_copy(&mut self) -> bool {
         let chosen = self.st.term.as_ref().and_then(|t| t.take_chosen());
@@ -1360,6 +1364,7 @@ impl App {
             What::Start if self.st.start_folder.is_some() => None,
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
+            What::Chat if self.st.letter.past => None,
             What::Chat => Some(Field::Chat),
             What::Settings(_) => Some(Field::Find),
             _ => None,
@@ -1442,6 +1447,9 @@ impl App {
             VK_V if ctrl => {
                 if let Some(s) = clipboard::read_text(host) {
                     t.insert(&s);
+                } else if f == Field::Chat && clipboard::has_things() {
+                    self.attach(Source::Clipboard);
+                    return false;
                 }
             }
             _ => return false,
@@ -1533,12 +1541,20 @@ impl App {
             Field::Town => self.later(Tick::Towns, 350),
             Field::Filter => self.filter_switcher(),
             Field::Clips => self.first_clip(),
+            Field::Chat => {
+                self.st.letter_edited();
+                self.look_for_hints();
+            }
             _ => {}
         }
     }
 
     // The keyboard.
 
+    /// Whether Enter would press something.
+    pub fn keyboard_on_a_button(&self) -> bool {
+        self.focus.is_some()
+    }
     fn key_down(&mut self, k: u16) {
         let k = VIRTUAL_KEY(k);
         self.key_used = false;
@@ -1564,6 +1580,7 @@ impl App {
         let letters = self.shown.menu.as_ref().is_some_and(|m| m.what == What::Menu(Menu::Letters));
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
+            _ if !menu && !ctrl && !shift && self.hint_key(k) => return,
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if ctrl && !menu && self.move_tile(k) => return,
             VK_ESCAPE if menu => return self.leave_menu(),
             VK_ESCAPE if self.st.start_folder.is_some() => {
@@ -1574,6 +1591,7 @@ impl App {
                 return self.show_folder(None);
             }
             VK_ESCAPE if self.st.peek && self.panel() == Some(&What::Clips) => return self.peek(),
+            VK_ESCAPE if self.st.letter.past && self.panel() == Some(&What::Chat) => return self.show_past(false),
             VK_ESCAPE => {
                 match self.st.field {
                     Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::Find) => {
@@ -2327,10 +2345,16 @@ impl App {
                 drop::hint(self.goal(n, x, y, load).map(|g| match g {
                     Goal::Bin => Hint { does: Does::Move, text: tr("Recycle Bin").into() },
                     Goal::Pin(_) => Hint { does: Does::Link, text: tr("Pin to the bar").into() },
+                    Goal::Chat => Hint { does: Does::Copy, text: "Show it to Claude".into() },
                     Goal::Open(id) => Hint { does: Does::Copy, text: tr("Open with {}").replace("{}", &self.st.app_name(&id)) },
                 }));
                 let on_pill = load != Load::Other && matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
+                if on_pill && self.shown.panel.is_none() && load != Load::Text && self.fetches() {
+                    if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
+                        self.st.letter.past = false;
+                        self.open_soft(What::Chat, m, r);
+                    }
+                } else if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
                     (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
                     if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
                         self.open_soft(What::Home, m, r);
@@ -2349,6 +2373,9 @@ impl App {
         let (slot, place) = self.screens[n].hit(&self.st, x, y)?;
         let files = matches!(load, Load::Files | Load::Programs);
         let on = place.and_then(|p| self.screens[n].spot(slot, p)).map(|s| &s.0.act);
+        if (files || load == Load::Pictures) && self.screens[n].surface(slot).is_some_and(|s| s.what == What::Chat) {
+            return Some(Goal::Chat);
+        }
         if files && matches!(on, Some(Act::Url(to)) if to == crate::views::bar::BIN) {
             return Some(Goal::Bin);
         }
@@ -2378,6 +2405,12 @@ impl App {
             self.goal(n, x, y, load)
         });
         self.dragged(h, load, None);
+        if goal == Some(Goal::Chat) && !(files.is_empty() && pictures.is_empty()) {
+            // It stays, and the words can follow.
+            let on = self.index(h).map(|n| self.screens[n].m.id);
+            self.open(What::Chat, on, None);
+            return self.attach(if files.is_empty() { Source::Bytes(pictures) } else { Source::Files(files) });
+        }
         match goal.filter(|_| !files.is_empty()) {
             Some(Goal::Bin) => return self.recycle(files),
             Some(Goal::Open(id)) => return self.open_files(id, files),
@@ -2386,7 +2419,7 @@ impl App {
                 util::thread("shortcuts", move || link.send(Msg::Dropped(files.iter().map(|f| apps::shortcut(f)).collect(), after)));
                 return self.later(Tick::Unhover, 350);
             }
-            None => {}
+            Some(Goal::Chat) | None => {}
         }
         if !files.is_empty() {
             self.keep(StashKind::Files(files));

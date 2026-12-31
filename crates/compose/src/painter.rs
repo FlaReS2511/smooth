@@ -36,6 +36,18 @@ pub struct TextStyle {
     pub wrap: bool,
 }
 
+/// How a part of a text differs from the rest. Counted in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Dress {
+    pub from: usize,
+    pub to: usize,
+    pub bold: bool,
+    pub italic: bool,
+    /// Letters that are all equally wide.
+    pub even: bool,
+    pub ink: Option<Color>,
+}
+
 type Key = (u32, u16, Align, bool, bool, bool);
 
 /// The sign that points the other way, for those that mean "back" and "further".
@@ -64,6 +76,8 @@ pub struct Shared {
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
+    /// How high paragraphs with parts of their own get. The same ones are asked for again and again while more is written below.
+    highs: RefCell<HashMap<u64, f32>>,
     /// Texts that did not fit where they were drawn, once somebody asked for them.
     cut: RefCell<Option<std::collections::BTreeSet<String>>>,
 }
@@ -83,6 +97,7 @@ impl Shared {
                 old_icons: false,
                 tabular,
                 widths: Default::default(),
+                highs: Default::default(),
                 cut: Default::default(),
                 formats: Default::default(),
                 even: Default::default(),
@@ -101,6 +116,7 @@ impl Shared {
         *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
+        self.highs.borrow_mut().clear();
     }
     /// Texts that were drawn since the last call and had to be cut. Nothing is collected before the first one.
     pub fn cut(&self) -> Vec<String> {
@@ -113,6 +129,7 @@ impl Shared {
             *self.locale.borrow_mut() = tag.into();
             self.formats.borrow_mut().clear();
             self.widths.borrow_mut().clear();
+            self.highs.borrow_mut().clear();
         }
         news
     }
@@ -264,6 +281,77 @@ impl Shared {
         unsafe { l.HitTestTextPosition(before, false, &mut x, &mut y, &mut m) }.ok()?;
         Some((x, y, m.height))
     }
+    /// A paragraph some parts of which are dressed differently. Its digits stay as they are, unless it has no such parts.
+    fn rich(&self, text: &str, parts: &[Dress], size: f32, weight: u16, w: f32, (align, rtl): (Align, bool)) -> Result<IDWriteTextLayout> {
+        let shown = if parts.is_empty() { shown(text, self.zero.get(), rtl) } else { text.into() };
+        let f = self.format(size, weight, align, true, false, rtl)?;
+        unsafe {
+            let l = self.dwrite.CreateTextLayout(&shown.encode_utf16().collect::<Vec<_>>(), &f, w, 1e5)?;
+            l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX })?;
+            for p in parts {
+                let r = range(text, p.from, p.to);
+                if p.bold {
+                    l.SetFontWeight(DWRITE_FONT_WEIGHT(weight.max(600) as i32), r)?;
+                }
+                if p.italic {
+                    l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, r)?;
+                }
+                if p.even {
+                    l.SetFontFamilyName(if self.has_even() { h!("Cascadia Mono") } else { h!("Consolas") }, r)?;
+                    // They look larger than the others.
+                    l.SetFontSize(size * 0.9, r)?;
+                }
+            }
+            Ok(l)
+        }
+    }
+    fn has_even(&self) -> bool {
+        let name = |f: IDWriteTextFormat| {
+            let mut b = [0u16; 32];
+            unsafe { f.GetFontFamilyName(&mut b) }.is_ok_and(|_| b.starts_with(&[b'C' as u16, b'a' as u16]))
+        };
+        self.even(12.0, false).is_ok_and(name)
+    }
+    /// How high such a paragraph gets in lines of this width.
+    pub fn rich_height(&self, text: &str, parts: &[Dress], size: f32, weight: u16, w: f32) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut key = std::hash::DefaultHasher::new();
+        (text, size.to_bits(), weight, w.to_bits()).hash(&mut key);
+        parts.iter().for_each(|p| (p.from, p.to, p.bold, p.italic, p.even).hash(&mut key));
+        let key = key.finish();
+        if let Some(h) = self.highs.borrow().get(&key) {
+            return *h;
+        }
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let Ok(()) = self.rich(text, parts, size, weight, w, (Align::Left, false)).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return 0.0 };
+        let mut all = self.highs.borrow_mut();
+        if all.len() > 4000 {
+            all.clear();
+        }
+        all.insert(key, m.height.ceil());
+        m.height.ceil()
+    }
+    /// `spot_in` for such a paragraph.
+    pub fn rich_spot(&self, text: &str, parts: &[Dress], size: f32, weight: u16, w: f32, at: usize) -> Option<(f32, f32, f32)> {
+        let l = self.rich(text, parts, size, weight, w, (Align::Left, false)).ok()?;
+        let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        let at = range(text, 0, at).length;
+        unsafe { l.HitTestTextPosition(at, false, &mut x, &mut y, &mut m) }.ok()?;
+        // Smaller letters are not as high as their line.
+        let mut lines = vec![DWRITE_LINE_METRICS::default(); 256];
+        let mut n = 0;
+        if unsafe { l.GetLineMetrics(Some(&mut lines), &mut n) }.is_ok() {
+            let (mut top, mut from) = (0.0, 0);
+            for line in &lines[..n as usize] {
+                from += line.length;
+                if at < from {
+                    return Some((x, top, line.height));
+                }
+                top += line.height;
+            }
+        }
+        Some((x, y, m.height))
+    }
     /// How far below the middle of the line its letters stand.
     pub fn baseline(&self, text: &str, size: f32, weight: u16) -> f32 {
         let (mut m, mut n) = ([DWRITE_LINE_METRICS::default()], 0);
@@ -356,6 +444,12 @@ impl Shared {
                 .count()
         }
     }
+}
+
+/// Bytes of a text as Windows counts them.
+fn range(text: &str, from: usize, to: usize) -> DWRITE_TEXT_RANGE {
+    let units = |a: usize, b: usize| text.get(a..b).map_or(0, |s| s.encode_utf16().count() as u32);
+    DWRITE_TEXT_RANGE { startPosition: units(0, from), length: units(from, to) }
 }
 
 /// An image in main memory; uploaded once per device.
@@ -635,6 +729,52 @@ impl<'a> Painter<'a> {
             let clip = if rtl || l.SetMaxWidth(w + 1000.0).is_err() { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_CLIP };
             self.dc.DrawTextLayout(v2(at.x, at.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | clip);
         }
+    }
+    /// A paragraph of which some parts look different, broken into lines as wide as `a`. `plate` lies under the letters of equal width.
+    /// Returns where each of the parts in `ask` is, line by line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rich(&self, s: &str, parts: &[Dress], a: Rect, size: f32, weight: u16, col: Color, plate: Color, ask: &[(usize, usize)]) -> Vec<Vec<Rect>> {
+        let none = || vec![vec![]; ask.len()];
+        if s.is_empty() || !self.sees(a) {
+            return none();
+        }
+        let rtl = self.mirrored && reads_rtl(s);
+        let align = if self.mirrored != rtl { Align::Right } else { Align::Left };
+        let to = self.at(a);
+        let Some((b, l)) = self.brush(col).zip(self.gfx.shared.rich(s, parts, size, weight, a.w, (align, rtl)).ok()) else { return none() };
+        // On the page, from where it begins there.
+        let places = |from: usize, end: usize| {
+            let r = range(s, from, end);
+            let mut found = vec![DWRITE_HIT_TEST_METRICS::default(); (r.length as usize).clamp(1, 200)];
+            let mut n = 0;
+            let _ = unsafe { l.HitTestTextRange(r.startPosition, r.length, 0.0, 0.0, Some(&mut found), &mut n) };
+            let mut all: Vec<Rect> = vec![];
+            for m in found.iter().take(n as usize).filter(|m| m.width > 0.0) {
+                match all.last_mut() {
+                    Some(r) if r.y == m.top && (r.right() - m.left).abs() < 0.5 => r.w += m.width,
+                    _ => all.push(rect(m.left, m.top, m.width, m.height)),
+                }
+            }
+            all
+        };
+        for p in parts {
+            if p.even {
+                for r in places(p.from, p.to) {
+                    let r = rect(to.x + r.x - 2.0, to.y + r.y + 1.0, r.w + 4.0, r.h - 1.0);
+                    if let Some(b) = self.brush(plate) {
+                        unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: self::r(r), radiusX: 4.0, radiusY: 4.0 }, &b) }
+                    }
+                }
+            }
+            if let Some(b) = p.ink.and_then(|i| self.brush(i)) {
+                unsafe {
+                    let _ = l.SetDrawingEffect(&b, range(s, p.from, p.to));
+                }
+            }
+        }
+        unsafe { self.dc.DrawTextLayout(v2(to.x, to.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
+        let back = |r: Rect| if self.mirrored { rect(a.x + a.w - r.right(), a.y + r.y, r.w, r.h) } else { r.offset(a.x, a.y) };
+        ask.iter().map(|(from, end)| places(*from, *end).into_iter().map(back).collect()).collect()
     }
     /// Code, broken into lines as wide as `a`. It is read from the left in every language.
     pub fn code(&self, s: &str, a: Rect, size: f32, col: Color) {

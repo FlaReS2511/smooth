@@ -5,7 +5,7 @@ use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
 use crate::views::spark::{self, Mood};
 use smooth_compose::glass::{fade, fade_late, go, go_at, scale, zoom};
-use smooth_compose::parts::{glide, push, soft_edges, Caret, Film, Frame, Lens, Marquee, Verse, Wave};
+use smooth_compose::parts::{glide, push, soft_edges, Caret, Film, Frame, Lens, Marquee, Turning, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
@@ -325,6 +325,9 @@ impl Body {
     fn middle(&mut self, cx: &Cx, w: &What) -> Result<()> {
         let before = std::mem::replace(&mut self.centre, self.out.centre);
         let Some(r) = self.centre.filter(|_| before != self.centre) else { return Ok(()) };
+        if *w == What::Chat && cx.st.chat.still {
+            return Ok(());
+        }
         // The end of something that grows is only followed by somebody who was there. Another one, further along, begins anew.
         let grows = |b: &Rect| b.h == 0.0 && r.h == 0.0 && b.x == r.x;
         if before.filter(grows).is_some_and(|b| self.scroll + 60.0 < b.y - self.area.h) {
@@ -546,6 +549,8 @@ pub struct Page {
     root: ContainerVisual,
     above: ContainerVisual,
     chrome: Layer,
+    /// Over the scrolled part.
+    cover: Option<Layer>,
     size: Rect,
     body: Option<Body>,
     /// The list of the day, which scrolls apart from the other one.
@@ -558,6 +563,8 @@ pub struct Page {
     marquee: Option<(Rect, String, Marquee)>,
     /// The mark of Claude: where, in which mood, whether it moves, and in which colour.
     spark: Option<((Rect, Mood, bool, Color), Film)>,
+    /// Where the ring is, whether it moves, and its colours.
+    turn: Option<((Rect, bool, Color, Color), Turning)>,
     verse: Option<(Rect, String, Verse)>,
     sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
@@ -597,6 +604,7 @@ impl Page {
             root,
             above,
             chrome,
+            cover: None,
             size: Rect::default(),
             body: None,
             day: None,
@@ -607,6 +615,7 @@ impl Page {
             wave: None,
             marquee: None,
             spark: None,
+            turn: None,
             verse: None,
             sprites: HashMap::new(),
             gone: vec![],
@@ -665,6 +674,13 @@ impl Page {
                 } else if let Some(old) = was {
                     self.drop_part(&old.clip);
                     b.scroll = if old.day == day { old.scroll.clamp(0.0, b.limit()) } else { 0.0 };
+                    // There is less room for it, or more. Whoever was at its end still is.
+                    if *w == What::Chat {
+                        if old.scroll + 60.0 >= old.limit() {
+                            b.scroll = b.limit();
+                        }
+                        (b.seen, b.centre) = (old.seen, old.centre);
+                    }
                     glide(&b.scroller, 0.0, -(b.scroll * cx.scale).round(), None)?;
                 }
                 // Another program that plays makes the list another one while it is still on its way.
@@ -733,11 +749,46 @@ impl Page {
         let (body, day) = (self.body.take(), self.day.take());
         self.body = self.lay(cx, w, body, self.out.body, None, swap)?;
         self.day = self.lay(cx, w, day, self.out.day, Some(cx.st.day), false)?;
+        self.cover(cx, w)?;
         if swap {
             // Places have new numbers: no frame may stay on the place it had.
             self.hover(cx, None)?;
             self.focus(cx, w, None)?;
         }
+        Ok(())
+    }
+
+    /// What lies over the scrolled part.
+    fn cover(&mut self, cx: &Cx, w: &What) -> Result<()> {
+        let kids = self.root.Children()?;
+        let Some(r) = self.out.cover else {
+            if let Some(l) = self.cover.take() {
+                kids.Remove(&l.visual)?;
+                if let Some(h) = self.hover.take() {
+                    kids.Remove(&h.visual)?;
+                }
+            }
+            return Ok(());
+        };
+        let new = self.cover.is_none();
+        let l = self.cover.take().map_or_else(|| cx.gfx.layer(), Ok)?;
+        l.paint(r.w, r.h, cx.scale, |p| views::cover(&mut Ui::new(p, cx.st, cx.ctx), w))?;
+        let at = px(r, cx.scale);
+        l.visual.SetOffset(Vector3 { X: at.x, Y: at.y, Z: 0.0 })?;
+        if new {
+            // A new list has come over it since, or the light under the pointer would be below.
+            if let Some(h) = self.hover.take() {
+                kids.Remove(&h.visual)?;
+            }
+            fade(&l.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+        } else {
+            kids.Remove(&l.visual)?;
+        }
+        match &self.hover {
+            Some(h) => kids.InsertBelow(&l.visual, &h.visual)?,
+            None => kids.InsertAtTop(&l.visual)?,
+        }
+        self.cover = Some(l);
         Ok(())
     }
 
@@ -847,6 +898,17 @@ impl Page {
                 }
                 kids.InsertAtTop(&film.visual)?;
                 self.spark = Some((new, film));
+            }
+        }
+        let now = self.out.turn.map(|(r, col)| (px(r, k), moves, col, pal.faint));
+        if now != self.turn.as_ref().map(|t| t.0) {
+            if let Some(t) = self.turn.take() {
+                self.part_out(cx, t.1.visual.cast()?, false)?;
+            }
+            if let Some(new @ (r, _, col, track)) = now {
+                let t = Turning::new(cx.gfx, r, k, moves.then(|| Duration::from_millis(1100)), |p| views::worklist::ring(p, p.area(), col, track))?;
+                kids.InsertAtTop(&t.visual)?;
+                self.turn = Some((new, t));
             }
         }
         // The words beside the mark come and go gently, also where nothing takes their place.
@@ -1098,8 +1160,9 @@ impl Page {
 
     /// What is at a point of the page. Later spots lie on top of earlier ones.
     pub fn hit(&self, x: f32, y: f32) -> Option<Place> {
+        let covered = self.out.cover.is_some_and(|r| r.contains(x, y));
         for (b, place) in [(&self.body, Place::Body as fn(usize) -> Place), (&self.day, Place::Day)] {
-            if let Some(b) = b.as_ref().filter(|b| b.area.contains(x, y)) {
+            if let Some(b) = b.as_ref().filter(|b| !covered && b.area.contains(x, y)) {
                 let (bx, by) = (x - b.area.x, y - b.area.y + b.scroll);
                 return b.out.spots.iter().rposition(|s| s.r.contains(bx, by)).map(place);
             }
@@ -1168,7 +1231,8 @@ impl Page {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
                     let f = hover(cx, (self.size.w, self.size.h))?;
-                    self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
+                    let below = self.cover.as_ref().unwrap_or(&self.chrome);
+                    self.root.Children()?.InsertAbove(&f.visual, &below.visual)?;
                     self.hover = Some(f);
                 }
                 let f = self.hover.as_ref().unwrap();

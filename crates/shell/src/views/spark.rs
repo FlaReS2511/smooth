@@ -165,6 +165,15 @@ pub fn words(c: &Palette) -> [Color; 3] {
 }
 /// What it does. Every step gives way to the next one.
 pub fn doing(ui: &mut Ui, r: Rect, size: f32) {
+    let now = ui.st.chat.doing().to_string();
+    line(ui, r, size, now);
+}
+/// The same where its list is out of sight: how far it is with that.
+pub fn far(ui: &mut Ui, r: Rect, size: f32) {
+    let now = ui.st.chat.progress().unwrap_or_else(|| ui.st.chat.doing().into());
+    line(ui, r, size, now);
+}
+fn line(ui: &mut Ui, r: Rect, size: f32, now: String) {
     let chat = &ui.st.chat;
     let [_, does, asks] = words(&ui.c);
     let col = if !chat.asks.is_empty() {
@@ -176,7 +185,7 @@ pub fn doing(ui: &mut Ui, r: Rect, size: f32) {
         ui.out.shine = Some(words(&ui.c)[0]);
         rgb(if ui.c.dark { 0x8f8d86 } else { 0x73726c })
     };
-    ui.out.verse = Some((r, chat.doing().into(), Ui::style(size, 400, col, Align::Left)));
+    ui.out.verse = Some((r, now, Ui::style(size, 400, col, Align::Left)));
 }
 
 #[cfg(test)]

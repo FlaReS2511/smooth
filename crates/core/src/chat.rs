@@ -1,4 +1,7 @@
 //! A conversation with Claude, as Claude Code passes it on: one JSON object per line in both directions.
+use crate::change::Change;
+use crate::letter::{blocks, Extra, Past, Waiting};
+use crate::worklist::{self, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -18,6 +21,15 @@ pub enum By {
 pub struct Turn {
     pub by: By,
     pub text: String,
+    /// What this step has changed in a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<Change>,
+    /// All the steps that begin here are shown.
+    #[serde(skip)]
+    pub all: bool,
+    /// The names of what went along with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
 }
 /// The conversation that belongs to a folder.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -28,6 +40,17 @@ pub struct Talk {
     pub session: Option<String>,
     /// Counts up, so that the folders used last are known.
     pub used: u64,
+    /// What it has written down to do.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<Task>,
+    /// When something was asked last, in seconds of UTC.
+    pub at: i64,
+    /// What is asked next, one after the other.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<Waiting>,
+    /// How many tokens it has in mind, and how many there is room for. 0: not known.
+    pub tokens: u64,
+    pub room: u64,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Question {
@@ -44,6 +67,8 @@ pub struct Ask {
     pub title: String,
     /// Everything it is about to do. Nobody can agree to what is not shown.
     pub detail: String,
+    /// What it would write, all of it.
+    pub change: Option<Change>,
     /// It does not ask for permission but wants to know something.
     pub questions: Vec<Question>,
     /// The answers so far.
@@ -64,6 +89,15 @@ pub struct Model {
     pub name: String,
     pub efforts: Vec<String>,
 }
+/// What can be asked for with a slash in front.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Command {
+    pub name: String,
+    pub about: String,
+    /// What else it wants to know.
+    pub wants: String,
+}
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Chat {
@@ -75,9 +109,13 @@ pub struct Chat {
     pub mode: String,
     /// What Claude Code has told about them.
     pub models: Vec<Model>,
+    pub commands: Vec<Command>,
     pub now: Talk,
     /// The conversations in other folders.
     pub others: BTreeMap<String, Talk>,
+    /// The conversations that were left for new ones, the last one at the end.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub past: Vec<Past>,
     /// An answer is on its way.
     #[serde(skip)]
     pub busy: bool,
@@ -86,20 +124,39 @@ pub struct Chat {
     pub step: String,
     #[serde(skip)]
     pub asks: Vec<Ask>,
+    /// Which model has answered last.
+    #[serde(skip)]
+    by: String,
     /// Which question is being answered. News about an older one comes too late.
     #[serde(skip)]
     pub run: u32,
+    /// The steps that write a file, until it is known what they have changed.
+    #[serde(skip)]
+    writes: Vec<(String, usize)>,
+    /// Somebody has opened or closed something. The list stays where it is until there is more to read.
+    #[serde(skip)]
+    pub still: bool,
 }
 /// What a line says.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Said {
     Session(String),
     Models(Vec<Model>),
+    Commands(Vec<Command>),
+    /// So many tokens it has in mind now, and which model that is. 0: nobody knows.
+    Tokens(u64, String),
+    /// How many there is room for, by model.
+    Room(Vec<(String, u64)>),
     /// Another paragraph begins.
     Break,
     /// The next piece of the answer.
     Text(String),
     Step(String),
+    /// The step just told writes a file, and is known by this name.
+    Writes(String),
+    /// What the step with that name has changed.
+    Changed(String, Box<Change>),
+    Tasks(worklist::News),
     Ask(Box<Ask>),
     /// The question with that number has become pointless.
     Withdraw(String),
@@ -119,6 +176,8 @@ pub const EFFORTS: [(&str, &str); 6] = [("", "Default effort"), ("low", "Low"), 
 /// So many turns and folders are kept.
 const TURNS: usize = 200;
 const FOLDERS: usize = 8;
+/// So many bytes of changed lines are kept in one conversation, the latest ones.
+const CHANGES: usize = 128 * 1024;
 
 /// What programs that lead a conversation say first. The answer tells about the models, and costs nothing.
 pub const HELLO: &str = r#"{"type":"control_request","request_id":"hello","request":{"subtype":"initialize"}}"#;
@@ -135,9 +194,24 @@ fn models(v: &Value) -> Vec<Model> {
     v.as_array().into_iter().flatten().filter_map(one).collect()
 }
 
+fn commands(v: &Value) -> Vec<Command> {
+    let one = |c: &Value| {
+        let of = |k: &str| c[k].as_str().map(line).unwrap_or_default();
+        // To begin anew there is a button, which clears the panel too.
+        Some(Command { name: of("name"), about: of("description"), wants: of("argumentHint") }).filter(|c| !c.name.is_empty() && c.name != "clear" && !c.name.contains(char::is_whitespace))
+    };
+    v.as_array().into_iter().flatten().filter_map(one).collect()
+}
+/// What it has read and written until then is what it has in mind.
+fn tokens(v: &Value) -> Option<Said> {
+    let all = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"].iter().filter_map(|k| v["usage"][*k].as_u64()).sum();
+    // What Claude Code says itself costs nothing.
+    (all > 0).then(|| Said::Tokens(all, v["model"].as_str().unwrap_or_default().into()))
+}
+
 /// The question as Claude Code reads it, on one line whatever is in it. `now` is only told with what is no command.
-pub fn question(text: &str, now: &str) -> String {
-    let content = if text.starts_with('/') { json!(text) } else { json!([{ "type": "text", "text": text }, { "type": "text", "text": format!("(Sent at {now})") }]) };
+pub fn question(text: &str, with: &[Extra], now: &str) -> String {
+    let content = if text.starts_with('/') && with.is_empty() { json!(text) } else { blocks(text, with, now) };
     json!({ "type": "user", "message": { "role": "user", "content": content } }).to_string()
 }
 
@@ -179,8 +253,8 @@ fn detail(tool: &str, input: &Value, reason: &str) -> String {
     let of = |k: &str| input[k].as_str().unwrap_or_default();
     let mut all = match tool {
         "Bash" | "PowerShell" => of("command").to_string(),
-        "Edit" => format!("{}\n\nInstead of:\n{}\n\nIt writes:\n{}", of("file_path"), of("old_string"), of("new_string")),
-        "Write" => format!("{}\n\n{}", of("file_path"), of("content")),
+        // The lines follow, see `wanted`.
+        "Edit" | "Write" => of("file_path").to_string(),
         "ExitPlanMode" => of("plan").to_string(),
         _ => serde_json::to_string_pretty(input).unwrap_or_default(),
     };
@@ -196,6 +270,33 @@ fn detail(tool: &str, input: &Value, reason: &str) -> String {
     all
 }
 
+/// What it would write.
+fn wanted(tool: &str, input: &Value) -> Option<Change> {
+    let of = |k: &str| input[k].as_str();
+    match tool {
+        "Edit" => Some(Change::wanted(of("file_path")?, of("old_string"), of("new_string")?)),
+        "Write" => Some(Change::wanted(of("file_path")?, None, of("content")?)),
+        _ => None,
+    }
+}
+
+/// What a call of a tool says.
+fn called(b: &Value) -> Vec<Said> {
+    let Some(tool) = b["name"].as_str() else { return vec![] };
+    let (id, input) = (b["id"].as_str().unwrap_or_default(), &b["input"]);
+    if worklist::quiet(tool) {
+        return worklist::called(tool, id, input).map(Said::Tasks).into_iter().collect();
+    }
+    let writes = matches!(tool, "Edit" | "Write") && !id.is_empty();
+    [Some(Said::Step(step(tool, input))), writes.then(|| Said::Writes(id.into()))].into_iter().flatten().collect()
+}
+/// What has come of one.
+fn done(v: &Value) -> Option<Said> {
+    let result = &v["tool_use_result"];
+    let id = v["message"]["content"].as_array()?.iter().find_map(|b| b["tool_use_id"].as_str())?;
+    worklist::answered(id, result).map(Said::Tasks).or_else(|| Some(Said::Changed(id.into(), Box::new(Change::told(result)?))))
+}
+
 pub fn hear(line: &str) -> Vec<Said> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
     let text = |p: &str| v.pointer(p).and_then(Value::as_str);
@@ -208,8 +309,10 @@ pub fn hear(line: &str) -> Vec<Said> {
         "stream_event" if text("/event/delta/type") == Some("text_delta") => text("/event/delta/text").map(|t| Said::Text(t.into())),
         "assistant" if !helper => {
             let all = v.pointer("/message/content").and_then(Value::as_array).map_or(&[][..], |a| a);
-            return all.iter().filter(|b| b["type"] == "tool_use").filter_map(|b| Some(Said::Step(step(b["name"].as_str()?, &b["input"])))).collect();
+            let steps = all.iter().filter(|b| b["type"] == "tool_use").flat_map(called);
+            return tokens(&v["message"]).into_iter().chain(steps).collect();
         }
+        "user" if !helper => done(&v),
         "control_request" if text("/request/subtype") == Some("can_use_tool") => {
             let (tool, input) = (text("/request/tool_name").unwrap_or_default(), v["request"]["input"].clone());
             let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
@@ -228,17 +331,27 @@ pub fn hear(line: &str) -> Vec<Said> {
                 } else {
                     String::new()
                 },
+                change: wanted(tool, &input),
                 input,
                 questions,
                 picked: vec![],
             })))
         }
-        "control_response" => Some(models(&v["response"]["response"]["models"])).filter(|m| !m.is_empty()).map(Said::Models),
+        // Until the next answer nobody knows how much is left of it.
+        "system" if text("/subtype") == Some("compact_boundary") => Some(Said::Tokens(0, String::new())),
+        "control_response" => {
+            let r = &v["response"]["response"];
+            let (models, commands) = (models(&r["models"]), commands(&r["commands"]));
+            let models = (!models.is_empty()).then_some(Said::Models(models));
+            return models.into_iter().chain((!commands.is_empty()).then_some(Said::Commands(commands))).collect();
+        }
         "control_cancel_request" => text("/request_id").map(|i| Said::Withdraw(i.into())),
         "result" => {
             let bad = v.get("is_error").and_then(Value::as_bool) == Some(true);
             let errors = || v["errors"].as_array().and_then(|e| e.first()?.as_str());
-            Some(Said::End(bad.then(|| text("/result").filter(|t| !t.is_empty()).or_else(errors).unwrap_or("Something went wrong").into())))
+            let end = Said::End(bad.then(|| text("/result").filter(|t| !t.is_empty()).or_else(errors).unwrap_or("Something went wrong").into()));
+            let room: Vec<_> = v["modelUsage"].as_object().into_iter().flatten().filter_map(|(m, u)| Some((m.clone(), u["contextWindow"].as_u64()?))).collect();
+            return (!room.is_empty()).then_some(Said::Room(room)).into_iter().chain([end]).collect();
         }
         _ => None,
     };
@@ -268,22 +381,23 @@ impl Ask {
     }
 }
 
+impl Talk {
+    /// How full its mind is, in percent, if that is known.
+    pub fn full(&self) -> Option<u32> {
+        (self.tokens > 0 && self.room > 0).then(|| (self.tokens as f64 / self.room as f64 * 100.0).round().clamp(1.0, 100.0) as u32)
+    }
+}
 impl Chat {
     /// Begin with a question. `false` while the last one is being answered, or if nothing was asked.
     pub fn ask(&mut self, text: &str) -> bool {
-        if self.busy || text.trim().is_empty() {
-            return false;
-        }
-        self.now.turns.push(Turn { by: By::User, text: text.trim().into() });
-        (self.busy, self.step) = (true, String::new());
-        self.run += 1;
-        true
+        self.ask_with(text, &[])
     }
     /// `false` if it changes nothing that can be seen.
     pub fn take(&mut self, run: u32, said: Said) -> bool {
         if run != self.run || !self.busy {
             return false;
         }
+        self.still = false;
         let turns = &mut self.now.turns;
         match said {
             Said::Session(id) => {
@@ -291,6 +405,19 @@ impl Chat {
                 return false;
             }
             Said::Models(m) => self.models = m,
+            Said::Commands(c) => self.commands = c,
+            Said::Tokens(n, by) => {
+                let was = self.now.full();
+                (self.now.tokens, self.by) = (n, by);
+                return self.now.full() != was;
+            }
+            Said::Room(all) => {
+                // Helpers may have used other models. The one with more room has something behind its name.
+                let own = all.iter().find(|m| m.0 == self.by).or(all.iter().find(|m| !self.by.is_empty() && m.0.starts_with(&self.by)));
+                let was = self.now.full();
+                self.now.room = own.map_or(0, |m| m.1);
+                return self.now.full() != was;
+            }
             Said::Break => match turns.last_mut() {
                 Some(t) if t.by == By::Claude => t.text += "\n\n",
                 _ => return false,
@@ -299,21 +426,38 @@ impl Chat {
                 self.step.clear();
                 match turns.last_mut() {
                     Some(last) if last.by == By::Claude => last.text += &t,
-                    _ => turns.push(Turn { by: By::Claude, text: t.trim_start().into() }),
+                    _ => turns.push(Turn { by: By::Claude, text: t.trim_start().into(), ..Turn::default() }),
                 }
             }
             Said::Step(t) => {
                 self.step.clone_from(&t);
-                turns.push(Turn { by: By::Step, text: t });
+                turns.push(Turn { by: By::Step, text: t, ..Turn::default() });
             }
+            Said::Writes(id) => {
+                self.writes.extend(turns.len().checked_sub(1).map(|n| (id, n)));
+                return false;
+            }
+            Said::Changed(id, change) => {
+                let Some(n) = self.writes.iter().position(|w| w.0 == id).map(|i| self.writes.remove(i).1) else { return false };
+                turns[n].change = Some(*change);
+                let mut left = CHANGES;
+                for c in turns.iter_mut().rev().filter_map(|t| t.change.as_mut()) {
+                    left = left.saturating_sub(c.text.len());
+                    if left == 0 {
+                        c.text = String::new();
+                    }
+                }
+            }
+            Said::Tasks(n) => return worklist::take(&mut self.now.tasks, n),
             Said::Ask(a) => self.asks.push(*a),
             Said::Withdraw(id) => self.asks.retain(|a| a.id != id),
             Said::End(wrong) => {
                 self.busy = false;
                 self.step.clear();
                 self.asks.clear();
+                self.writes.clear();
                 if let Some(text) = wrong.filter(|w| turns.last().is_none_or(|t| t.text.trim() != w.trim())) {
-                    turns.push(Turn { by: By::Trouble, text });
+                    turns.push(Turn { by: By::Trouble, text, ..Turn::default() });
                 }
                 turns.drain(..turns.len().saturating_sub(TURNS));
             }
@@ -347,15 +491,20 @@ impl Chat {
         }
         let mut a = self.asks.remove(0);
         let answers: serde_json::Map<_, _> = a.questions.iter().zip(&a.picked).map(|(q, p)| (q.text.clone(), json!(p))).collect();
-        self.now.turns.push(Turn { by: By::User, text: a.picked.join("\n") });
+        self.now.turns.push(Turn { by: By::User, text: a.picked.join("\n"), ..Turn::default() });
         a.input["answers"] = answers.into();
         Some(a.reply(json!({ "behavior": "allow", "updatedInput": a.input })))
     }
-    /// Forget the conversation in this folder.
+    /// Begin a new conversation in this folder. The one before is kept.
     pub fn clear(&mut self) {
-        (self.now, self.busy) = (Talk { used: self.now.used, ..Talk::default() }, false);
+        let used = self.now.used;
+        let was = std::mem::replace(&mut self.now, Talk { used, ..Talk::default() });
+        self.leave(self.folder.clone(), was);
+        self.busy = false;
         self.step.clear();
         self.asks.clear();
+        self.writes.clear();
+        self.still = false;
         self.run += 1;
     }
     /// Go to another folder, and on with what was talked about there.
@@ -363,13 +512,16 @@ impl Chat {
         if self.busy || folder == self.folder {
             return;
         }
+        self.hold();
         let next = self.others.values().map(|t| t.used).max().unwrap_or(0).max(self.now.used) + 1;
         let there = self.others.remove(folder).unwrap_or_default();
         let was = std::mem::replace(&mut self.now, Talk { used: next, ..there });
         self.others.insert(std::mem::replace(&mut self.folder, folder.into()), was);
         while self.others.len() > FOLDERS {
             let Some(oldest) = self.others.iter().min_by_key(|t| t.1.used).map(|t| t.0.clone()) else { break };
-            self.others.remove(&oldest);
+            if let Some(t) = self.others.remove(&oldest) {
+                self.leave(oldest, t);
+            }
         }
     }
     /// The other folders, the last one first.
@@ -400,6 +552,25 @@ impl Chat {
         } else {
             format!("{name} · {}", named(&EFFORTS, &self.effort))
         }
+    }
+    /// Show what a step has changed, or no more.
+    pub fn unfold(&mut self, n: usize) {
+        if let Some(c) = self.now.turns.get_mut(n).and_then(|t| t.change.as_mut()).filter(|c| !c.text.is_empty()) {
+            c.open ^= true;
+            self.still = true;
+        }
+    }
+    /// Show all the steps that begin with that one, or only the last ones.
+    pub fn unfold_steps(&mut self, n: usize) {
+        if let Some(t) = self.now.turns.get_mut(n) {
+            t.all ^= true;
+            self.still = true;
+        }
+    }
+    /// How far it is with its list, and what it does there. What it waits for matters more.
+    pub fn progress(&self) -> Option<String> {
+        let (n, of, task) = worklist::now(&self.now.tasks).filter(|_| self.busy && self.asks.is_empty())?;
+        Some(format!("{n}/{of} · {}", task.doing()))
     }
     /// What it is doing, in a few words.
     pub fn doing(&self) -> &str {
@@ -494,10 +665,10 @@ mod tests {
 
     #[test]
     fn a_question_stays_on_one_line() {
-        let q = question("a \"b\"\nc", "9:00");
+        let q = question("a \"b\"\nc", &[], "9:00");
         assert!(!q.contains('\n'));
         assert_eq!(serde_json::from_str::<Value>(&q).unwrap().pointer("/message/content/0/text").unwrap(), "a \"b\"\nc");
-        assert_eq!(serde_json::from_str::<Value>(&question("/compact", "9:00")).unwrap().pointer("/message/content").unwrap(), "/compact");
+        assert_eq!(serde_json::from_str::<Value>(&question("/compact", &[], "9:00")).unwrap().pointer("/message/content").unwrap(), "/compact");
     }
     #[test]
     fn hears_what_matters() {
@@ -584,6 +755,34 @@ mod tests {
         assert_eq!(hear(r#"{"type":"control_response","response":{"request_id":"other"}}"#), []);
     }
     #[test]
+    fn knows_what_can_be_asked_for_with_a_slash() {
+        let l = r#"{"type":"control_response","response":{"request_id":"hello","response":{"models":[{"value":"haiku"}],"commands":[{"name":"compact","description":"Free up\nroom","argumentHint":"<how>"},{"name":"clear"},{"name":""},{}]}}}"#;
+        let mut c = Chat::default();
+        c.ask("x");
+        hear(l).into_iter().for_each(|s| assert!(c.take(1, s)));
+        assert_eq!((c.models.len(), c.commands), (1, vec![Command { name: "compact".into(), about: "Free up…".into(), wants: "<how>".into() }]));
+    }
+    #[test]
+    fn tells_how_full_its_mind_is() {
+        let mut c = Chat::default();
+        c.ask("x");
+        let mut say = |l: &str| hear(l).into_iter().map(|s| c.take(1, s)).collect::<Vec<_>>();
+        let used = |n: u64, helper: &str| {
+            format!(
+                r#"{{"type":"assistant","parent_tool_use_id":{helper},"message":{{"model":"claude-x","content":[],"usage":{{"input_tokens":10,"cache_creation_input_tokens":{n},"cache_read_input_tokens":27000,"output_tokens":4}}}}}}"#
+            )
+        };
+        assert_eq!(say(&used(500, "null")), [false], "how much room there is comes with the end");
+        assert!(say(&used(90000, "\"a\"")).is_empty(), "a helper has a mind of its own");
+        assert!(say(r#"{"type":"assistant","message":{"model":"<synthetic>","content":[],"usage":{"input_tokens":0}}}"#).is_empty());
+        assert_eq!(say(r#"{"type":"result","modelUsage":{"claude-haiku":{"contextWindow":200000},"claude-x[1m]":{"contextWindow":100000}}}"#), [true, true]);
+        assert_eq!(c.now.full(), Some(28), "the last answer, not all of them together");
+        c.ask("y");
+        assert!(c.take(2, hear(&used(43000, "null")).remove(0)));
+        assert_eq!(c.now.full(), Some(70));
+        assert!(c.take(2, hear(r#"{"type":"system","subtype":"compact_boundary"}"#).remove(0)) && c.now.full().is_none());
+    }
+    #[test]
     fn answers_its_questions_one_after_the_other() {
         let mut c = Chat::default();
         c.ask("x");
@@ -612,5 +811,84 @@ mod tests {
         assert_eq!((c.now.turns[0].text.as_str(), folder_name(&c.folder), folder_name(r"C:\")), ("in a", "a", "C:"));
         (0..20).for_each(|i| c.go(&format!(r"C:\{i}")));
         assert_eq!(c.others.len(), FOLDERS);
+    }
+    #[test]
+    fn a_list_is_kept_beside_the_steps() {
+        let mut c = Chat::default();
+        c.ask("x");
+        let run = c.run;
+        let go = |c: &mut Chat, l: &str| {
+            hear(l).into_iter().for_each(|s| {
+                c.take(run, s);
+            })
+        };
+        let call = |id: &str, tool: &str, input: &str| format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{tool}","input":{input}}}]}}}}"#);
+        let made = |id: &str, n: u32| {
+            format!(r#"{{"type":"user","message":{{"content":[{{"tool_use_id":"{id}","type":"tool_result","content":"ok"}}]}},"tool_use_result":{{"task":{{"id":"{n}","subject":"s"}}}}}}"#)
+        };
+        for l in [
+            call("s", "ToolSearch", r#"{"query":"select:TaskCreate"}"#),
+            call("a", "TaskCreate", r#"{"subject":"Read","activeForm":"Reading"}"#),
+            made("a", 1),
+            call("b", "TaskCreate", r#"{"subject":"Write"}"#),
+            made("b", 2),
+            call("c", "TaskUpdate", r#"{"taskId":"1","status":"in_progress"}"#),
+        ] {
+            go(&mut c, &l);
+        }
+        assert!(c.now.turns.len() == 1 && c.now.tasks.len() == 2 && c.doing() == "Thinking", "{:?}", c.now);
+        assert_eq!(c.progress().as_deref(), Some("1/2 · Reading"));
+        go(&mut c, &call("d", "TaskUpdate", r#"{"taskId":"1","status":"completed"}"#));
+        let helper = call("e", "TaskUpdate", r#"{"taskId":"2","status":"completed"}"#).replacen('{', r#"{"parent_tool_use_id":"h","#, 1);
+        go(&mut c, &helper);
+        assert_eq!(c.progress(), None, "nothing is told to go on");
+        c.take(run, Said::End(None));
+        // It is not done, so it stays, also until the next day.
+        let mut c: Chat = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(c.ask("Go on") && c.now.tasks.len() == 2);
+        c.take(c.run, hear(&call("f", "TaskUpdate", r#"{"taskId":"2","status":"completed"}"#)).remove(0));
+        c.take(c.run, Said::End(None));
+        assert!(c.now.tasks.len() == 2 && c.ask("Something else") && c.now.tasks.is_empty());
+    }
+    #[test]
+    fn knows_which_step_has_changed_what() {
+        let mut c = Chat::default();
+        c.ask("x");
+        let go = |c: &mut Chat, l: String| {
+            hear(&l).into_iter().for_each(|s| {
+                c.take(1, s);
+            })
+        };
+        let edit = |id: &str| format!(r#"{{"type":"tool_use","id":"{id}","name":"Edit","input":{{"file_path":"C:\\a.rs"}}}}"#);
+        let result = |id: &str, what: &str| format!(r#"{{"type":"user","message":{{"content":[{{"tool_use_id":"{id}","type":"tool_result"}}]}},"tool_use_result":{what}}}"#);
+        go(&mut c, format!(r#"{{"type":"assistant","message":{{"content":[{},{}]}}}}"#, edit("1"), edit("2")));
+        go(&mut c, result("1", r#""Error: it is not in there""#));
+        go(&mut c, result("2", r#"{"filePath":"C:\\a.rs","structuredPatch":[{"newStart":1,"lines":["-a","+b"]}]}"#));
+        go(&mut c, result("9", r#"{"filePath":"C:\\a.rs","structuredPatch":[]}"#));
+        assert!(c.now.turns[1].change.is_none() && c.now.turns[2].change.as_ref().is_some_and(|c| c.added == 1 && !c.open));
+        c.unfold(2);
+        assert!(c.still && c.now.turns[2].change.as_ref().unwrap().open);
+        // Only the latest are kept with all their lines.
+        for n in 10..40 {
+            go(&mut c, format!(r#"{{"type":"assistant","message":{{"content":[{}]}}}}"#, edit(&n.to_string())));
+            go(&mut c, result(&n.to_string(), &json!({"type": "create", "filePath": "a", "content": format!("{}\n", "x".repeat(300)).repeat(60), "structuredPatch": []}).to_string()));
+        }
+        let kept: Vec<_> = c.now.turns.iter().filter_map(|t| t.change.as_ref()).map(|c| c.text.len()).collect();
+        assert!(kept[0] == 0 && *kept.last().unwrap() > 9000 && kept.iter().sum::<usize>() <= CHANGES, "{kept:?}");
+        assert!(serde_json::to_string(&c).unwrap().len() < CHANGES * 2);
+    }
+    #[test]
+    fn shows_all_it_would_write() {
+        let mut c = Chat::default();
+        c.ask("x");
+        c.take(1, permission("", "Edit", r#"{"file_path":"C:\\a.rs","old_string":"a","new_string":"b","replace_all":true}"#));
+        let a = &c.asks[0];
+        assert!(a.detail.contains("a.rs") && a.detail.contains("Everywhere") && a.change.as_ref().unwrap().text == "-a\n+b\n");
+        let long = "y".repeat(50_000);
+        c.take(1, permission("", "Write", &json!({"file_path": "b", "content": long}).to_string()));
+        assert!(c.asks[1].change.as_ref().unwrap().text.contains(&long));
+        // Without the usual words, all there is.
+        c.take(1, permission("", "NotebookEdit", r#"{"new_source":"z"}"#));
+        assert!(c.asks[2].change.is_none() && c.asks[2].detail.contains('z'));
     }
 }

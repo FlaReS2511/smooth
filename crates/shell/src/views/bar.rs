@@ -240,7 +240,7 @@ fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
         Island::Pill => Some(match st.pill(monitor) {
             Pill::Toast => super::note::whole(st.toast.as_ref()?),
             Pill::Chat if !st.chat.busy => (pair(super::terminal::TITLE, st.running().unwrap_or_default()), Act::Toggle(What::Chat)),
-            Pill::Chat => (pair("Claude", st.chat.doing()), Act::Toggle(What::Chat)),
+            Pill::Chat => (pair("Claude", st.chat.progress().unwrap_or_else(|| st.chat.doing().into())), Act::Toggle(What::Chat)),
             Pill::Agents => match st.busy_agents()[..] {
                 [a] => (pair(&a.title, doing(a.phase)), Act::Agent(a.id.clone())),
                 [a, ..] if a.by != Maker::T3 => (a.by.name().into(), Act::Agent(a.id.clone())),
@@ -1272,7 +1272,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             // It keeps its width while the steps change, or the whole bar would move with each of them.
             f.add(170.0f32.min(ctx.w * 0.16), |ui, r| {
                 ui.text(smooth_core::chat::folder_name(&st.chat.folder), rect(r.x, 6.0, r.w, 18.0), 13.0, 600, super::spark::words(&c)[0]);
-                super::spark::doing(ui, rect(r.x, 23.0, r.w, 16.0), 11.5);
+                super::spark::far(ui, rect(r.x, 23.0, r.w, 16.0), 11.5);
             });
             f.gap(18.0);
         }

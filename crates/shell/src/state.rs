@@ -410,6 +410,16 @@ pub enum Act {
     /// Enough of this answer.
     ChatStop,
     ChatNew,
+    /// Leave that out of the question.
+    Unattach(u64),
+    /// Never ask what waits for its turn, or ask it now or next.
+    Unwait(u64),
+    Release(u64),
+    /// Show the earlier conversations, or no longer.
+    Past(bool),
+    /// Go back to one of them, or delete it.
+    Back(u64),
+    Forgotten(u64),
     /// End the shell, and what runs in it.
     TermEnd,
     /// Run that line in the shell, where one can see it.
@@ -423,6 +433,14 @@ pub enum Act {
     ChatAllow(smooth_core::chat::Word),
     /// The answer to its question.
     ChatPick(String),
+    /// Show what a step has changed, or no more.
+    ChatChange(usize),
+    /// Show all steps from this one on, or only the last ones.
+    ChatSteps(usize),
+    /// Take that one of what is suggested.
+    ChatHint(usize),
+    /// Look at a file in its folder.
+    ChatFile(String),
     Quit,
     RestartExplorer,
 }
@@ -741,6 +759,8 @@ pub struct State {
     pub no_place: Cell<Option<isize>>,
     /// The pill waits in the corner, as Claude works and nobody looks.
     pub corner: bool,
+    /// The screen the chat is open on, and whether the pill was in the corner there. It stays where it was, below the panel.
+    pub chat_at: Option<(isize, bool)>,
     /// The words of the song that plays. None of them can be known, too; `None` means nobody has said yet.
     pub lyrics: Option<Arc<[Line]>>,
     /// The brightness, 0–1, after its keys were pressed, and until when the pill shows it.
@@ -780,6 +800,9 @@ pub struct State {
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
     pub chat: smooth_core::chat::Chat,
+    pub letter: crate::letter::Letter,
+    /// The files in its folder, and what the words in its field may become.
+    pub near: crate::near::Near,
     /// The shell, once somebody has opened it.
     pub term: Option<crate::term::Terminal>,
     /// It is shown in the chat.
@@ -953,6 +976,7 @@ impl State {
             told_until: None,
             no_place: Cell::new(None),
             corner: false,
+            chat_at: None,
             lyrics: None,
             light: None,
             hint: None,
@@ -983,6 +1007,8 @@ impl State {
             month: false,
             drafts: Default::default(),
             chat: Default::default(),
+            letter: Default::default(),
+            near: Default::default(),
             term: None,
             dock: false,
             field: None,
@@ -1383,6 +1409,10 @@ impl State {
         } else {
             self.pill_rest()
         }
+    }
+    /// Whether the pill of this screen waits in the corner.
+    pub fn cornered(&self, monitor: isize) -> bool {
+        self.chat_at.filter(|c| c.0 == monitor).map_or(self.corner, |c| c.1)
     }
     /// There is a shell in the chat.
     pub fn docked(&self) -> bool {

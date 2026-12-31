@@ -739,13 +739,10 @@ impl App {
     /// Once the chat is closed the pill waits for Claude in the corner, until it is done and has said so. The panel opens again where the pill is.
     fn corner(&mut self) {
         let news = || self.st.toast.as_ref().is_some_and(|t| t.to == To::Chat && t.until > Instant::now());
-        let corner = match self.panel() {
-            Some(What::Chat) => self.st.corner,
-            // It needs the room there.
-            Some(What::Terminal) => true,
-            _ => self.st.chat.busy || self.st.running().is_some() || news(),
-        };
-        if std::mem::replace(&mut self.st.corner, corner) != corner {
+        // The terminal needs the room there.
+        let corner = self.panel() == Some(&What::Terminal) || self.st.chat.busy || self.st.running().is_some() || news();
+        let open = self.shown.panel.as_ref().filter(|p| p.what == What::Chat).map(|p| (p.monitor, self.st.cornered(p.monitor)));
+        if (std::mem::replace(&mut self.st.corner, corner), std::mem::replace(&mut self.st.chat_at, open)) != (corner, open) {
             self.dirty |= topic::PILL | topic::VIEW;
         }
     }
@@ -1320,6 +1317,9 @@ impl App {
                 let here = |p: &Option<Panel>| p.as_ref().is_some_and(|p| self.screen(p.monitor).is_none_or(|s| s.input == h));
                 // What is in the middle of the screen is a window of its own, and stays next to the others.
                 if !on && !self.soft && here(&self.shown.panel) && !self.panel().is_some_and(|w| in_the_middle(w) || self.has_shell(w)) {
+                    if self.panel() == Some(&What::Chat) {
+                        self.st.letter.left = Some(Instant::now());
+                    }
                     self.close(false);
                 } else if !on {
                     if here(&self.shown.menu) {
@@ -2015,10 +2015,16 @@ impl App {
                 self.chat_heard(run, said);
             }
             Msg::Term(run, n) => self.shell_says(run, n),
-            Msg::ChatModels(m) => {
+            Msg::Near(n) => self.near_heard(n),
+            Msg::ChatModels(m, c) => {
                 st.chat.models = m;
+                // A conversation knows those of its folder too.
+                if st.chat.commands.is_empty() {
+                    st.chat.commands = c;
+                }
                 self.chat_changed();
             }
+            Msg::Attached(id, found) => self.attached(id, found),
             Msg::ChatFolder(f) => {
                 st.chat.go(&f);
                 self.chat_changed();
@@ -2955,11 +2961,13 @@ impl App {
                 if self.st.toast.take_if(|t| t.to == To::Chat).is_some() {
                     self.dirty |= topic::NOTES;
                 }
+                self.st.letter.past = false;
                 self.set_field(Some(Field::Chat));
+                self.near_files();
                 // Once, and then with every question.
                 if self.st.chat.models.is_empty() && !std::mem::replace(&mut self.models_asked, true) {
                     let link = self.link.clone();
-                    util::thread("models", move || crate::ask::models(|m| link.send(Msg::ChatModels(m))));
+                    util::thread("models", move || crate::ask::models(|m, c| link.send(Msg::ChatModels(m, c))));
                 }
             }
             What::Home | What::Calendar => {
@@ -3478,10 +3486,10 @@ impl App {
         }
     }
     /// Ask Claude what was just written down as asked.
-    pub fn chat_begin(&mut self, text: String) {
+    pub fn chat_begin(&mut self, text: String, with: Vec<smooth_core::letter::Extra>) {
         let c = &self.st.chat;
         let (run, session) = (c.run, c.now.session.clone());
-        let job = crate::ask::Job { text, session, folder: c.folder.clone(), model: c.model.clone(), effort: c.effort.clone(), mode: c.mode.clone() };
+        let job = crate::ask::Job { text, with, session, folder: c.folder.clone(), model: c.model.clone(), effort: c.effort.clone(), mode: c.mode.clone() };
         let (to, more) = std::sync::mpsc::channel();
         self.chat_to = Some(to);
         self.chat_on = self.shown.panel.as_ref().map_or(self.chat_on, |p| p.monitor);
@@ -3503,6 +3511,7 @@ impl App {
     }
     /// It is written down, and shown wherever it can be seen.
     pub fn chat_changed(&mut self) {
+        self.st.note_question();
         self.unsaved.chat = true;
         self.after(Tick::Save, 2000);
         self.dirty |= topic::VIEW | topic::PILL;
@@ -3510,14 +3519,17 @@ impl App {
     }
     fn chat_heard(&mut self, run: u32, said: Said) {
         let news = matches!(said, Said::Ask(_) | Said::End(_));
-        let (was, waited) = (self.st.chat.doing().to_string(), self.st.chat.asks.len());
+        let wrong = matches!(said, Said::End(Some(_)));
+        let does = |st: &State| (st.chat.doing().to_string(), st.chat.progress());
+        let (was, waited) = (does(&self.st), self.st.chat.asks.len());
         if !self.st.chat.take(run, said) {
             return;
         }
+        self.st.note_question();
         if self.panel() == Some(&What::Chat) {
             self.dirty |= topic::VIEW;
         }
-        if self.st.chat.doing() != was {
+        if does(&self.st) != was {
             self.dirty |= topic::PILL;
         }
         if !news {
@@ -3526,6 +3538,14 @@ impl App {
         self.chat_changed();
         if !self.st.chat.busy {
             self.chat_to = None;
+            self.near_files();
+            // The next one would run into the same limit, or go on from something that is not there.
+            if wrong {
+                self.st.chat.hold();
+            }
+            if let Some(next) = self.st.chat.due() {
+                return self.ask_claude(next);
+            }
         }
         if self.panel() == Some(&What::Chat) || self.quiet() || self.st.chat.busy && self.st.chat.asks.len() <= waited {
             return;

@@ -155,13 +155,16 @@ fn codex(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
 const CHAT: Duration = Duration::from_secs(24 * 3600);
 /// The words of an answer come in lumps. They are shown a few at a time, this far apart.
 const BEAT: Duration = Duration::from_millis(33);
-const HOW: &str = "The user talks to you through a small chat panel on the desktop. It shows plain text, so write without Markdown, and keep answers short unless asked for more. \
-    The one exception is code: put it in a fenced block with its language. When there is a command for the user to run, give each one a fenced block of its own tagged powershell, \
-    on a single line and complete, without a prompt sign: the panel shows a button there that runs it in Windows PowerShell 5.1, in the folder you work in.";
+const HOW: &str = "The user talks to you through a small chat panel on the desktop. It shows simple Markdown: bold, italics, headings, lists, links and inline code, but no pictures, and tables only as plain lines, so do without them. \
+    Keep answers short unless asked for more. Write the names of files in inline code, with their path from the folder you work in: the panel opens them on a click. \
+    Put code in a fenced block with its language. When there is a command for the user to run, give each one a fenced block of its own tagged powershell, \
+    on a single line and complete, without a prompt sign: the panel shows a button there that runs it in Windows PowerShell 5.1, in the folder you work in. For work in three steps or more keep a task list with TaskCreate and TaskUpdate, one task in progress at a time: the panel shows it.";
 
 /// What to ask, and how.
 pub struct Job {
     pub text: String,
+    /// What goes along with it.
+    pub with: Vec<smooth_core::letter::Extra>,
     pub session: Option<String>,
     pub folder: String,
     pub model: String,
@@ -183,6 +186,8 @@ impl Job {
         let sources = self.sources(home);
         let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
         args.extend(["--permission-prompt-tool", "stdio", "--setting-sources", sources, "--append-system-prompt", HOW]);
+        // With newer models Claude Code leaves these out unless they are named. They only write the list the panel shows.
+        args.extend(["--allowedTools", "TaskCreate,TaskUpdate"]);
         args.extend(["--permission-mode", if self.mode.is_empty() { "default" } else { &self.mode }]);
         for (name, value) in [("--model", self.model.as_str()), ("--effort", &self.effort), ("--resume", self.session.as_deref().unwrap_or_default())] {
             if !value.is_empty() {
@@ -194,20 +199,26 @@ impl Job {
 }
 
 /// Which models the plan has. Nothing is asked of any of them.
-pub fn models(hear: impl FnOnce(Vec<chat::Model>)) {
+pub fn models(hear: impl FnOnce(Vec<chat::Model>, Vec<chat::Command>)) {
     let Ok(exe) = find_claude() else { return };
     let args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--safe-mode", "--no-session-persistence", "--tools", "", "--setting-sources", ""];
-    let mut found = None;
+    let (mut found, mut commands) = (vec![], vec![]);
     let _ = talk(&exe, &args, &util::data_dir(), PATIENCE, Some(chat::HELLO), |line| {
-        found = chat::hear(line).into_iter().find_map(|s| if let Said::Models(m) = s { Some(m) } else { None });
-        if found.is_some() {
-            Next::End
-        } else {
+        for s in chat::hear(line) {
+            match s {
+                Said::Models(m) => found = m,
+                Said::Commands(c) => commands = c,
+                _ => {}
+            }
+        }
+        if found.is_empty() {
             Next::Listen
+        } else {
+            Next::End
         }
     });
-    if let Some(m) = found {
-        hear(m);
+    if !found.is_empty() {
+        hear(found, commands);
     }
 }
 fn now_text(t: i64) -> String {
@@ -285,7 +296,7 @@ pub fn chat(job: &Job, more: &Receiver<String>, mut hear: impl FnMut(Said)) {
     }
     let home = home.to_string_lossy();
     let mut end = None;
-    let done = converse(&exe, &job.args(&home), &dir, CHAT, &format!("{}\n{}", chat::HELLO, chat::question(&job.text, &now_text(util::local_now()))), more, |line| {
+    let done = converse(&exe, &job.args(&home), &dir, CHAT, &format!("{}\n{}", chat::HELLO, chat::question(&job.text, &job.with, &now_text(util::local_now()))), more, |line| {
         for said in chat::hear(line) {
             match said {
                 Said::End(e) => {
@@ -436,7 +447,7 @@ mod tests {
     }
     #[test]
     fn the_file_with_the_settings_of_the_user_is_never_read() {
-        let mut j = Job { text: "x".into(), session: None, folder: String::new(), model: String::new(), effort: String::new(), mode: String::new() };
+        let mut j = Job { text: "x".into(), with: vec![], session: None, folder: String::new(), model: String::new(), effort: String::new(), mode: String::new() };
         let sources = |j: &Job| {
             let a = j.args(r"C:\Users\Me");
             a[a.iter().position(|x| *x == "--setting-sources").unwrap() + 1].to_string()

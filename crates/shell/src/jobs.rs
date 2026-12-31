@@ -114,9 +114,12 @@ pub enum Msg {
     /// One of the programs has answered, or a file with limits was written.
     MoreLimits,
     ChatFolder(String),
+    /// What was read to go along with a question, in place of that one beside the field.
+    Attached(u64, Vec<crate::letter::Found>),
     /// From the shell with that number.
     Term(u32, crate::term::News),
-    ChatModels(Vec<smooth_core::chat::Model>),
+    ChatModels(Vec<smooth_core::chat::Model>, Vec<smooth_core::chat::Command>),
+    Near(crate::near::News),
     /// What Claude says to the question with that number.
     Chat(u32, smooth_core::chat::Said),
     Release(crate::update::Answer),

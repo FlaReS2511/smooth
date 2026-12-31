@@ -599,7 +599,34 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::Device(id));
                 self.dirty |= topic::SOUND;
             }
-            Act::ChatStop => self.chat_to = None,
+            Act::ChatStop => {
+                self.chat_to = None;
+                // Whether the others still make sense is for the user to say.
+                self.st.chat.hold();
+                self.dirty |= topic::VIEW;
+            }
+            Act::Unattach(id) => self.unattach(id),
+            Act::Unwait(id) => {
+                self.st.chat.unwait(id);
+                self.chat_changed();
+            }
+            Act::Release(id) => {
+                match self.st.chat.release(id) {
+                    Some(w) => self.ask_claude(w),
+                    None => self.chat_changed(),
+                };
+            }
+            Act::Past(on) => self.show_past(on),
+            Act::Back(id) => {
+                if self.st.chat.back(id) {
+                    self.show_past(false);
+                    self.chat_changed();
+                }
+            }
+            Act::Forgotten(id) => {
+                self.st.chat.forget(id);
+                self.chat_changed();
+            }
             Act::ChatNew => {
                 self.chat_to = None;
                 self.st.chat.clear();
@@ -639,6 +666,8 @@ impl App {
             }
             Act::ChatModel(m) => {
                 self.st.chat.model = m;
+                // Another one has room for more, or less.
+                self.st.chat.now.room = 0;
                 self.chat_changed();
             }
             Act::ChatEffort(e) => {
@@ -653,9 +682,24 @@ impl App {
                 let answer = self.st.chat.allow(word);
                 self.chat_say(answer);
             }
+            Act::ChatHint(n) => self.take_hint(n),
+            Act::ChatFile(f) => {
+                self.expect();
+                self.close(false);
+                let (dir, tools) = (crate::near::folder(&self.st.chat.folder), self.st.cfg.tools.clone());
+                util::thread("open", move || crate::near::open(&tools, &dir, &f));
+            }
             Act::ChatPick(p) => {
                 let answer = self.st.chat.pick(&p);
                 self.chat_say(answer);
+            }
+            Act::ChatChange(n) => {
+                self.st.chat.unfold(n);
+                self.dirty |= topic::VIEW;
+            }
+            Act::ChatSteps(n) => {
+                self.st.chat.unfold_steps(n);
+                self.dirty |= topic::VIEW;
             }
             Act::Mixer => {
                 self.st.mixer ^= true;
@@ -1065,18 +1109,7 @@ impl App {
         match f {
             Field::Search | Field::Filter | Field::Clips | Field::Find => {}
             Field::FolderName => self.set_field(None),
-            Field::Chat => {
-                if self.st.chat.asks.first().is_some_and(|a| a.question().is_some()) {
-                    if !text.is_empty() {
-                        let answer = self.st.chat.pick(&text);
-                        clear(self);
-                        self.chat_say(answer);
-                    }
-                } else if self.st.chat.ask(&text) {
-                    clear(self);
-                    self.chat_begin(text);
-                }
-            }
+            Field::Chat => self.send_letter(),
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 // On another day's page a day has to be named only to mean a different one.

@@ -143,20 +143,31 @@ pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
 }
 /// As a PNG file has it.
 pub fn png(p: &Pixels) -> Result<Vec<u8>> {
+    encode(p, &GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA)
+}
+/// As a JPEG file has it: much smaller for a photo. Whatever can be seen through gets white behind it.
+pub fn jpeg(p: &Pixels) -> Result<Vec<u8>> {
+    let paper = |q: &[u8; 4]| {
+        let rest = 255 - q[3];
+        [q[0].saturating_add(rest), q[1].saturating_add(rest), q[2].saturating_add(rest), 255]
+    };
+    encode(&Pixels { bgra: p.bgra.as_chunks::<4>().0.iter().flat_map(paper).collect(), ..*p }, &GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR)
+}
+fn encode(p: &Pixels, container: &GUID, format: GUID) -> Result<Vec<u8>> {
     unsafe {
         let f = wic()?;
         let bmp = f.CreateBitmapFromMemory(p.w, p.h, &GUID_WICPixelFormat32bppPBGRA, p.w * 4, &p.bgra)?;
         let c = f.CreateFormatConverter()?;
-        c.Initialize(&bmp, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        c.Initialize(&bmp, &format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let s = SHCreateMemStream(None).ok_or(Error::from(E_OUTOFMEMORY))?;
-        let e = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        let e = f.CreateEncoder(container, std::ptr::null())?;
         e.Initialize(&s, WICBitmapEncoderNoCache)?;
         let mut fr = None;
         e.CreateNewFrame(&mut fr, std::ptr::null_mut())?;
         let fr = fr.ok_or(Error::from(E_FAIL))?;
         fr.Initialize(None)?;
         fr.SetSize(p.w, p.h)?;
-        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        let mut fmt = format;
         fr.SetPixelFormat(&mut fmt)?;
         fr.WriteSource(&c, std::ptr::null())?;
         fr.Commit()?;

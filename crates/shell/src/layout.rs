@@ -22,9 +22,9 @@ pub fn more_apps(st: &State, sh: &Shared, mut ctx: Ctx) -> bool {
     st.tasks_on(ctx.monitor).len() > ctx.apps
 }
 /// Where along the bar an island belongs. While Claude works behind a closed panel the pill makes way, as far as it can.
-fn zone(st: &State, i: Island) -> Option<Zone> {
+fn zone(st: &State, monitor: isize, i: Island) -> Option<Zone> {
     let own = st.cfg.bar.zone(i);
-    if st.corner && i == Island::Pill && own.is_some() {
+    if st.cornered(monitor) && i == Island::Pill && own.is_some() {
         Some(Zone::Right)
     } else {
         own
@@ -73,7 +73,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         items.retain(|i| i.kind != Island::Pill);
     }
     // In the corner nothing is beyond the pill.
-    if st.corner {
+    if st.cornered(ctx.monitor) {
         items.sort_by_key(|i| i.kind == Island::Pill);
     }
     // The apps take what the others leave.
@@ -97,14 +97,14 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = long(*ctx, Island::Apps);
     }
-    let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| zone(st, i.kind) == Some(z)).copied().collect::<Vec<_>>());
+    let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| zone(st, ctx.monitor, i.kind) == Some(z)).copied().collect::<Vec<_>>());
     let mut placed = rows([&left, &middle, &right], width, GAP, margin);
     if let Some((i, s)) = grown {
         // A panel stays over its island. At an end of the bar it opens towards the middle, and next to the pill away from that.
-        let hold = match zone(st, i) {
+        let hold = match zone(st, ctx.monitor, i) {
             Some(Zone::Left) => 0.0,
             Some(Zone::Right) => 1.0,
-            _ if zone(st, Island::Pill) != Some(Zone::Middle) => 0.5,
+            _ if zone(st, ctx.monitor, Island::Pill) != Some(Zone::Middle) => 0.5,
             _ => match at(i).cmp(&at(Island::Pill)) {
                 Ordering::Less => 1.0,
                 Ordering::Equal => 0.5,
@@ -189,7 +189,7 @@ pub fn no_room(st: &State, sh: &Shared, mut ctx: Ctx) -> Vec<Island> {
 pub fn alone(st: &State, ctx: Ctx, len: f32) -> f32 {
     let whole = st.cfg.bar.edge.turn((ctx.w, ctx.h)).0;
     let far = (whole - st.cfg.bar.distance - len).floor();
-    match zone(st, Island::Pill) {
+    match zone(st, ctx.monitor, Island::Pill) {
         Some(Zone::Left) => {
             if mirrored(st) {
                 far
@@ -209,7 +209,7 @@ pub fn alone(st: &State, ctx: Ctx, len: f32) -> f32 {
 }
 /// Keep an open panel where it is although its row has become wider or narrower.
 pub fn hold(st: &State, ctx: Ctx, places: &mut Vec<(Island, Rect)>, i: Island, x: f32) {
-    let zone = |k: Island| zone(st, k);
+    let zone = |k: Island| zone(st, ctx.monitor, k);
     // From where the row begins, and back again.
     let from = |x: f32, w: f32| if mirrored(st) { ctx.w - x - w } else { x };
     let Some(dx) = places.iter().find(|p| p.0 == i).map(|p| from(x, p.1.w) - from(p.1.x, p.1.w)).filter(|dx| *dx != 0.0) else { return };
@@ -310,6 +310,11 @@ mod tests {
         let open = at(&islands(&st, &sh, &mut ctx, Some((Island::Pill, (460.0, 580.0)))), Island::Pill);
         assert_eq!((open.right(), open.w), (pill.right(), 460.0));
         assert!(on_screen(ctx, desk(&st, ctx)));
+        // Where the chat was opened before it began to work the pill stays below it, and goes to the corner on the other screens.
+        st.chat_at = Some((ctx.monitor, false));
+        assert_eq!(at(&islands(&st, &sh, &mut ctx, None), Island::Pill), at(&before, Island::Pill));
+        ctx.monitor += 1;
+        assert_eq!(at(&islands(&st, &sh, &mut ctx, None), Island::Pill), pill);
     }
     #[test]
     fn the_pill_can_rest_in_other_ways() {

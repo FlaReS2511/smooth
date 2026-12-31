@@ -10,6 +10,8 @@ mod input;
 mod install;
 mod jobs;
 mod layout;
+mod letter;
+mod near;
 mod overlay;
 mod pick;
 mod render;

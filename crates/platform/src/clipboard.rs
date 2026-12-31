@@ -94,6 +94,17 @@ pub fn read_text(owner: isize) -> Option<String> {
     unsafe { text_in(HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0)) }
 }
 
+/// Whether there are files or a picture. Only asked about, not looked at.
+pub fn has_things() -> bool {
+    has(CF_HDROP.0 as u32) || has(CF_DIB.0 as u32) || has(unsafe { RegisterClipboardFormatW(PNG) })
+}
+/// All there is, because the user pastes it: secrets too. Waits for its turn, and for the program that has to hand it over: not for the
+/// thread with the windows.
+pub fn read_things(owner: isize) -> Option<Clip> {
+    let _open = Open::within(owner, 400)?;
+    read_open()
+}
+
 /// A window for a thread to read with. Windows lets everyone in who names the same window, or none at
 /// all, and whoever closes the clipboard first closes it for the others too.
 pub fn reader() -> isize {

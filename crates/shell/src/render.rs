@@ -292,7 +292,8 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
             What::Update
         }
-        "chat" | "chat-empty" | "chat-asks" | "chat-question" | "chat-terminal" | "pill-chat" | "pill-chat-asks" | "pill-terminal" => {
+        "chat" | "chat-words" | "chat-writing" | "chat-commands" | "chat-files" | "chat-empty" | "chat-letter" | "chat-tasks-letter" | "chat-held" | "chat-past" | "chat-asks" | "chat-question"
+        | "chat-terminal" | "chat-tasks" | "chat-tasks-long" | "chat-change" | "chat-edit" | "pill-tasks" | "pill-chat" | "pill-chat-asks" | "pill-terminal" => {
             use smooth_core::chat::{hear, Said};
             let ask = |tool: &str, input: &str, more: &str| {
                 hear(&format!(r#"{{"type":"control_request","request_id":"r","request":{{"subtype":"can_use_tool","tool_name":"{tool}","input":{input}{more}}}}}"#)).remove(0)
@@ -317,18 +318,110 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     st.chat.take(1, Said::Step(s.into()));
                 }
             }
+            if name.contains("tasks") || name == "chat-change" {
+                let long = name.ends_with("long");
+                let (done, waits) = if long { (4, 9) } else { (1, 2) };
+                let one = |n: usize| {
+                    let (what, doing) = [
+                        ("Read the settings", "Reading the settings"),
+                        ("Correct the switch", "Correcting the switch"),
+                        ("Run the tests", "Running the tests"),
+                        ("Look at the page", "Looking at the page"),
+                    ][n % 4];
+                    let stage = ["completed", "in_progress", "pending"][(n >= done) as usize + (n > done) as usize];
+                    format!(r#"{{"content":"{what}","activeForm":"{doing}","status":"{stage}"}}"#)
+                };
+                let all = (0..done + 1 + waits).map(one).collect::<Vec<_>>().join(",");
+                let list = format!(
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"l","name":"TodoWrite","input":{{"todos":[{all}]}}}},{{"type":"tool_use","id":"e","name":"Edit","input":{{"file_path":"C:\\Code\\notes\\page.rs"}}}}]}}}}"#
+                );
+                let told = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"e","type":"tool_result","content":"ok"}]},"tool_use_result":{"filePath":"C:\\Code\\notes\\page.rs","structuredPatch":[{"oldStart":41,"oldLines":4,"newStart":41,"newLines":5,"lines":[" fn page(ui: &mut Ui) {","-    let on = ui.st.cfg.dark;","+    // The switch shows what is chosen, not what Windows says.","+    let on = ui.st.cfg.look.dark.unwrap_or(ui.st.dark);","     ui.toggle(row, on, \"Dark\", Act::Dark);"," }"]},{"oldStart":90,"oldLines":2,"newStart":91,"newLines":1,"lines":["     }","-    todo!()"]}]}}"#;
+                for l in [list.as_str(), told] {
+                    hear(l).into_iter().for_each(|s| {
+                        st.chat.take(1, s);
+                    });
+                }
+                if name == "chat-change" {
+                    st.chat.unfold(st.chat.now.turns.len() - 1);
+                }
+            }
+            if name == "chat-edit" {
+                st.chat.take(1, ask("Edit", r#"{"file_path":"C:\\Code\\notes\\page.rs","old_string":"fn page(ui: &mut Ui) {\n    let on = ui.st.cfg.dark;\n}","new_string":"fn page(ui: &mut Ui) {\n    // The switch shows what is chosen, not what Windows says.\n    let on = ui.st.cfg.look.dark.unwrap_or(ui.st.dark);\n}"}"#, r#","permission_suggestions":[{"type":"setMode","mode":"acceptEdits"}]"#));
+            }
+            if name.ends_with("letter") || name == "chat-held" {
+                use smooth_core::letter::Extra;
+                let look = |name: &str| Extra::Picture { name: name.into(), path: String::new(), image: None };
+                st.chat.wait("Xong thì sửa luôn trang giới thiệu", vec![]);
+                st.chat.wait("Rồi so với hình này nhé, xem chữ có bị lệch so với cái nút ở góc bên phải không", vec![Extra::File(r"C:\\a.png".into())]);
+                let sky = |i: u32| Bitmap::new(72, 72, (0..72 * 72).flat_map(|p| [200, (90 + p / 72 * 2) as u8, (40 * i + p % 72) as u8, 255]).collect());
+                let carry = |id: u64, what, face| crate::letter::Carry { id, what, face };
+                st.letter.with = vec![
+                    carry(1, Some(look("Picture")), Some(sky(1))),
+                    carry(2, Some(Extra::File(r"C:\Code\notes\settings.rs".into())), None),
+                    carry(3, Some(look("Ảnh chụp màn hình 2026-12-31.png")), Some(sky(3))),
+                    carry(4, None, None),
+                ];
+                if name == "chat-held" {
+                    st.chat.hold();
+                    st.chat.take(1, Said::End(None));
+                    st.letter.with.clear();
+                    st.chat.now.turns[0].with = vec!["Picture".into(), "settings.rs".into()];
+                }
+            }
+            if name == "chat-past" {
+                st.chat.take(1, Said::End(None));
+                let now = views::bar::utc(st);
+                for (i, (q, ago)) in
+                    [("Giải thích file này giúp mình", 0), ("Vì sao máy khởi động chậm?", 86_400 * 3), ("Đổi tên tất cả ảnh trong thư mục theo ngày chụp, giữ nguyên thứ tự và phần đuôi", 7200)]
+                        .iter()
+                        .enumerate()
+                {
+                    if i > 0 {
+                        st.chat.ask(q);
+                        st.chat.now.at = now - ago;
+                        st.chat.take(st.chat.run, Said::End(None));
+                    }
+                    st.chat.clear();
+                }
+                (st.letter.past, st.field) = (true, None);
+            }
+            if name == "chat-words" || name == "chat-writing" {
+                let all = "## Đã sửa xong\n\nMình sửa **ba chỗ** trong `src/settings.rs`, và *một chỗ nhỏ* ở page.rs:\n\n- Nút **Lưu** giờ ghi cả `[look]` lẫn `font`\n- Đọc thêm ở [trang này](https://example.com/look), nhất là phần nói về cách chọn màu cho giao diện tối\n  - Mục con, kèm `cargo test`\n1. Chạy lại\n2. Bấm thử\n\n> Chưa thử trên màn hình thứ hai.\n\n| Bài | Kết quả |\n|---|---|\n| core | **đạt** |\n| shell | đạt |\n\n```powershell\ncargo test --workspace\n```\nXong thì bảo mình nhé, còn *vướng";
+                let to = if name == "chat-words" { all.len() } else { all.find("trang này").unwrap() + 4 };
+                st.chat.take(1, Said::Text(all[..to].into()));
+                st.near = crate::near::Near::staged(&["src/settings.rs", "page.rs"], &[]);
+                if name == "chat-words" {
+                    st.chat.take(1, Said::End(None));
+                }
+            }
+            (st.chat.now.tokens, st.chat.now.room) = (46_300, 200_000);
+            if name == "chat-commands" || name == "chat-files" {
+                let c = |name: &str, about: &str, wants: &str| smooth_core::chat::Command { name: name.into(), about: about.into(), wants: wants.into() };
+                st.chat.commands = vec![
+                    c("compact", "Free up context by summarizing the conversation so far", "<optional instructions>"),
+                    c("code-review", "Review the current diff for correctness bugs", ""),
+                    c("context", "Show current context usage", ""),
+                    c("config", "Set a config value", "key=value"),
+                    c("security-check", "Look for holes in the pending changes on the current branch", ""),
+                ];
+                st.near = crate::near::Near::staged(&[], &["src/settings.rs", "src/views/settings.rs", "docs/settings.md", "Cài đặt.md", "setup.toml", "src/page.rs", "src/app.rs", "assets/set.png"]);
+                st.chat.take(1, Said::End(None));
+                st.drafts.insert(Field::Chat, TextBox::new(if name == "chat-files" { "sửa giúp mình @set" } else { "/co" }));
+                st.field = Some(Field::Chat);
+                st.suggest();
+            }
             if name == "chat-terminal" {
                 st.chat.take(1, Said::Text("Chạy lệnh này để xem mạng có ổn không:\n```powershell\nping -n 60 127.0.0.1\n```\nXong thì bảo mình nhé.".into()));
                 st.chat.take(1, Said::End(None));
             }
-            if name.ends_with("asks") {
+            if name.ends_with("-asks") {
                 let rules = r#","permission_suggestions":[{"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"cargo test *"}]}]"#;
                 st.chat.take(1, ask("Bash", r#"{"command":"cargo test --workspace","description":"Run all tests"}"#, rules));
             }
             if name == "chat-question" {
                 st.chat.take(1, ask("AskUserQuestion", r#"{"questions":[{"question":"Which colour should the button have?","options":[{"label":"Blue"},{"label":"Green"}]}]}"#, ""));
             }
-            st.field = Some(Field::Chat);
+            st.field = (!st.letter.past).then_some(Field::Chat);
             if name.starts_with("pill") {
                 (st.track, st.code) = (None, None);
                 What::Island(Island::Pill)
@@ -877,6 +970,9 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
         if let Some((r, mood)) = out.spark {
             views::spark::still(p, r, mood, views::spark::colour(&st.pal));
         }
+        if let Some((r, col)) = out.turn {
+            views::worklist::ring(p, r, col, st.pal.faint);
+        }
         if let Some((r, c)) = out.wave {
             for i in 0..5 {
                 let h = r.h * [0.45, 0.8, 1.0, 0.6, 0.3][i];
@@ -922,6 +1018,9 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
             p.clip(r);
             p.inner(rect(r.x, r.y, r.w, h), |p| views::day(&mut Ui::new(p, st, ctx)));
             p.unclip();
+        }
+        if let Some(r) = out.cover {
+            p.inner(r, |p| views::cover(&mut Ui::new(p, st, ctx), w));
         }
     });
     out
