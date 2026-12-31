@@ -111,8 +111,9 @@ pub fn ask(who: Who, seen: Option<i64>, by: Audience) -> bool {
 
 /// Claude Code answers `/usage` by itself, and that costs nothing. Anything else in its place would be a question to the model, so these go to
 /// the program as they are, never through a shell. Versions without `--safe-mode` refuse to start with it, before they send anything; it also
-/// keeps out hooks, plugins and servers of the user, which have no business here.
-const QUESTION: [&str; 9] = ["-p", "/usage", "--output-format", "stream-json", "--verbose", "--safe-mode", "--no-session-persistence", "--tools", ""];
+/// keeps out hooks, plugins and servers of the user, which have no business here. Without the settings of the user it is the sign-in with the plan
+/// that answers, and not some other server those may name, which knows nothing of the plan.
+const QUESTION: [&str; 11] = ["-p", "/usage", "--output-format", "stream-json", "--verbose", "--safe-mode", "--no-session-persistence", "--tools", "", "--setting-sources", ""];
 /// The first version with `--safe-mode`.
 const OLDEST: Version = [2, 1, 169];
 type Version = [u32; 3];
@@ -279,7 +280,7 @@ mod tests {
                 }
             }
             let asked = std::fs::read_to_string(dir.join("asked.txt")).unwrap();
-            assert!(asked.lines().all(|l| l.trim() == "-p /usage --output-format stream-json --verbose --safe-mode --no-session-persistence --tools \"\""), "{asked}");
+            assert!(asked.lines().all(|l| l.trim() == "-p /usage --output-format stream-json --verbose --safe-mode --no-session-persistence --tools \"\" --setting-sources \"\""), "{asked}");
             assert_eq!((m.outcome, asked.lines().count()), (outcome, times));
             let _ = std::fs::remove_dir_all(dir);
         }

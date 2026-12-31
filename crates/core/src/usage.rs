@@ -273,6 +273,11 @@ pub fn claude_app(json: &str, now: i64) -> Option<Plan> {
         let used = num(last, &[k])?.clamp(0.0, 100.0) as f32;
         Some(Window { label: String::new(), used: if now - seen >= length { 0.0 } else { used }, resets_at: 0, length, worth: None })
     };
+    // Some versions write once when they start, with nothing used, and never again. After a while that says nothing.
+    let blank = ["fh", "sd"].iter().all(|k| num(last, &[k]).is_none_or(|n| n <= 0.0));
+    if blank && now - seen > 1800 {
+        return None;
+    }
     let windows: Vec<_> = [win("fh", 5 * 3600), win("sd", 7 * DAY)].into_iter().flatten().collect();
     (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, ..Default::default() })
 }
@@ -474,6 +479,8 @@ mod tests {
         for bad in ["", "[]", "{}", r#"{"samples":[]}"#, r#"{"samples":[{"t":1,"u":{}}]}"#, r#"{"samples":[{"t":"x","u":{"fh":1}}]}"#] {
             assert_eq!(claude_app(bad, 0), None, "{bad}");
         }
+        let started = r#"{"version":2,"samples":[{"t":100000000,"u":{"fh":0,"sd":0}}]}"#;
+        assert!(claude_app(started, 101_000).is_some() && claude_app(started, 102_000).is_none(), "written once at the start");
     }
     #[test]
     fn an_older_reading_can_know_when_it_starts_over() {

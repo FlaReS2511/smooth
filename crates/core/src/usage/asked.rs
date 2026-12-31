@@ -28,7 +28,10 @@ pub fn claude_report(jsonl: &str, seen: i64) -> Report {
         let more = |p: &str| v.pointer(p).and_then(Value::as_f64).is_some_and(|n| n > 0.0);
         more("/num_turns") || more("/total_cost_usd") || more("/message/usage/output_tokens")
     };
-    if lines.iter().any(spent) {
+    // Without a sign-in there is a turn that never reached a model, and nothing to pay for.
+    let refused = lines.iter().any(|v| v.get("error").and_then(Value::as_str) == Some("authentication_failed"));
+    let free = |v: &Value| refused && v.pointer("/num_turns").and_then(Value::as_i64) == Some(1) && v.pointer("/total_cost_usd").and_then(Value::as_f64) == Some(0.0);
+    if lines.iter().any(|v| spent(v) && !free(v)) {
         return Report::Spent;
     }
     let row = |l: &Value| {
@@ -140,6 +143,14 @@ mod tests {
         }
         // Even if it was stopped before the end.
         assert_eq!(claude_report("{\"type\":\"assistant\",\"message\":{\"usage\":{\"output_tokens\":3}}}\n{\"type\":\"res", 0), Report::Spent);
+    }
+    #[test]
+    fn nobody_signed_in_costs_nothing() {
+        let of = |cost: &str| {
+            let said = r#"{"type":"assistant","message":{"model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}},"error":"authentication_failed"}"#;
+            claude_report(&format!(r#"{said}{}{{"type":"result","is_error":true,"num_turns":1,"total_cost_usd":{cost},"result":"Not logged in"}}"#, '\n'), 0)
+        };
+        assert_eq!((of("0"), of("0.01")), (Report::Nothing, Report::Spent), "it may be asked again after signing in");
     }
     #[test]
     fn a_seat_without_limits_over_time_has_money_for_the_month() {

@@ -56,6 +56,10 @@ pub fn talk(exe: &Path, args: &[&str], dir: &Path, time: Duration, first: Option
     let job = Job::new().map_err(Error::other)?;
     let mut c = Command::new(exe);
     c.args(args).current_dir(dir).stdin(if first.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::null());
+    // Keys and servers for something else than the plan, perhaps left by whoever started Smooth.
+    for v in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] {
+        c.env_remove(v);
+    }
     let mut p = c.creation_flags(CREATE_NO_WINDOW.0).spawn()?;
     // Nothing runs that could not be ended.
     if let Err(e) = job.take(&p) {
