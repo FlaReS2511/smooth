@@ -348,6 +348,18 @@ pub fn mode_name(m: Mode) -> &'static str {
     }
 }
 
+/// Where the sound goes.
+fn output(st: &State) -> Option<&smooth_platform::audio::Device> {
+    st.sound.devices.iter().find(|d| d.id == st.sound.device)
+}
+fn output_glyph(st: &State) -> char {
+    if output(st).is_some_and(|d| d.headphones) {
+        g::HEADPHONES
+    } else {
+        g::SPEAKER
+    }
+}
+
 fn wide_tile(ui: &mut Ui, r: Rect, t: Tile) {
     let st = ui.st;
     let n = &st.net;
@@ -379,9 +391,8 @@ fn wide_tile(ui: &mut Ui, r: Rect, t: Tile) {
             wide(ui, r, t, g::BLUETOOTH, "Bluetooth", sub, on, Act::Bluetooth(!on), n.bluetooth.map(|_| open(Quick::Bluetooth)));
         }
         Tile::Sound => {
-            let out = st.sound.devices.iter().find(|d| d.id == st.sound.device);
-            let glyph = if out.is_some_and(|d| d.headphones) { g::HEADPHONES } else { g::SPEAKER };
-            wide(ui, r, t, glyph, tr("Sound"), out.map_or(tr("No output"), |d| &d.name), !st.sound.muted && out.is_some(), Act::Mute, Some(open(Quick::Sound)));
+            let out = output(st);
+            wide(ui, r, t, output_glyph(st), tr("Sound"), out.map_or(tr("No output"), |d| &d.name), !st.sound.muted && out.is_some(), Act::Mute, Some(open(Quick::Sound)));
         }
         Tile::Power => {
             let plan = st.mode.map(mode_name).or(st.plans.iter().find(|p| p.active).map(|p| p.name.as_str())).unwrap_or("");
@@ -476,11 +487,17 @@ fn main(ui: &mut Ui, mut a: Rect) {
     }
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
+    let outputs = volume.cut_right(38.0);
     volume.cut_right(6.0);
     let loud = if st.sound.muted { 0.0 } else { st.sound.volume };
     ui.slider(volume, loud, Some(volume_glyph(st)), tr("Volume"), Slide::Volume).alt = Act::Open(What::Quick(Quick::Sound));
     level(ui, volume, loud, &if st.sound.muted { tr("Muted").to_string() } else { percent(loud) });
     a.cut_top(10.0);
+
+    // Beside the volume, where Windows has it too: the arrow in the tile is easily missed, and the tile can be hidden.
+    let to = tr("Play through");
+    let tip = output(st).map_or(to.to_string(), |d| pair(to, &d.name));
+    ui.icon_button(outputs, output_glyph(st), to, Act::Open(What::Quick(Quick::Sound))).tip = Some(tip);
 
     let label = tr("Volume mixer");
     let toggle = ui.icon_button(button, if st.mixer { g::UP } else { g::DOWN }, label, Act::Mixer);
@@ -942,6 +959,18 @@ mod tests {
         st.sound.sessions = vec![smooth_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 560.0);
+    }
+    #[test]
+    fn the_outputs_are_one_click_away_without_the_tile() {
+        use crate::ui::tests::{screen, state, Easel};
+        let mut st = state();
+        st.cfg.quick.tiles = vec![];
+        let ctx = screen(1080.0);
+        let out = Easel::new().draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let of = |f: fn(&Act) -> bool| out.spots.iter().find(|s| f(&s.act)).unwrap().r;
+        let to = of(|a| matches!(a, Act::Open(What::Quick(Quick::Sound))));
+        let (volume, mixer) = (of(|a| matches!(a, Act::Slide(Slide::Volume))), of(|a| matches!(a, Act::Mixer)));
+        assert!(volume.right() <= to.x && to.right() <= mixer.x, "{volume:?} {to:?} {mixer:?}");
     }
     #[test]
     fn project_opens_the_windows_chooser_and_offers_display_settings() {

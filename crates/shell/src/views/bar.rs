@@ -453,7 +453,7 @@ pub fn device_color(percent: u8, c: &Palette) -> Color {
     }
 }
 
-/// The symbols beside the clock, from left to right. The one for sound is a button of its own, the others open the quick settings.
+/// The symbols that open the quick settings, from left to right.
 fn symbols(st: &State) -> Vec<Symbol> {
     let all = [
         (Symbol::Microphone, !st.in_use.microphone.is_empty()),
@@ -466,14 +466,11 @@ fn symbols(st: &State) -> Vec<Symbol> {
 }
 /// Is there always one of them to click on? What is only in use now and then does not count.
 pub fn opens_quick(st: &State) -> bool {
-    symbols(st).iter().any(|s| !matches!(s, Symbol::Microphone | Symbol::Camera | Symbol::Sound))
+    symbols(st).iter().any(|s| !matches!(s, Symbol::Microphone | Symbol::Camera))
 }
 /// What they say, in words.
 pub fn status(st: &State) -> Vec<String> {
-    symbols(st).iter().filter_map(|s| word(st, s)).collect()
-}
-fn word(st: &State, s: &Symbol) -> Option<String> {
-    match s {
+    let words = |s: &Symbol| match s {
         Symbol::Microphone => Some(tr("{} is listening").replace("{}", &st.app_name(st.in_use.microphone.first()?))),
         Symbol::Camera => Some(pair(tr("Camera in use"), st.app_name(st.in_use.camera.first()?))),
         Symbol::Network if st.net.flight => Some([tr("Airplane mode"), &st.net.name].join(" ").trim_end().to_string()),
@@ -483,7 +480,8 @@ fn word(st: &State, s: &Symbol) -> Option<String> {
         Symbol::Sound => Some(format!("{} {}", tr("Volume"), percent(st.sound.volume))),
         Symbol::Battery => st.battery.as_ref().map(|b| smooth_core::i18n::percent(b.percent) + comma() + &super::quick::battery(b)),
         _ => None,
-    }
+    };
+    symbols(st).iter().filter_map(words).collect()
 }
 
 /// The pinned icons, and how many of them a screen has room for. Without the arrow one place is for the number of the others.
@@ -676,9 +674,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     }
                 });
             }
-            let (sound, shown): (Vec<_>, Vec<_>) = symbols(st).into_iter().partition(|s| *s == Symbol::Sound);
+            let shown = symbols(st);
             if !shown.is_empty() {
-                let words: Vec<_> = shown.iter().filter_map(|s| word(st, s)).collect();
+                let words = status(st);
                 chunk(f, tr("Quick settings"), words.join(comma()), Some(words.join(" · ")), Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
                     for (n, s) in shown.iter().enumerate() {
                         if n > 0 {
@@ -690,6 +688,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                             // Wi-Fi can stay on in airplane mode, and then nothing else would tell.
                             (Symbol::Network, _) if st.net.flight => f.icon(g::AIRPLANE, 15.0, c.text),
                             (Symbol::Network, _) => f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim }),
+                            (Symbol::Sound, _) => f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text }),
                             (Symbol::Battery, Some(b)) => {
                                 f.icon(battery_glyph(b), 17.0, battery_color(b, &c, c.text));
                                 let low = b.percent <= Status::LOW && !b.plugged;
@@ -706,14 +705,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                             _ => {}
                         }
                     }
-                });
-            }
-            // Leads straight to the choice of where the sound goes, which nobody found behind the quick settings.
-            if let Some(s) = sound.first() {
-                let out = st.sound.devices.iter().find(|d| d.id == st.sound.device).map(|d| d.name.clone());
-                let words: Vec<_> = word(st, s).into_iter().chain(out).collect();
-                chunk(f, tr("Sound"), words.join(comma()), Some(words.join(" · ")), Act::Toggle(What::Quick(Quick::Sound)), &mut |f| {
-                    f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text })
                 });
             }
             // All of a date in numbers is too long for an upright bar.
@@ -1905,9 +1896,6 @@ mod tests {
         st.net.flight = true;
         assert_eq!(says(&st), "Airplane mode Lighthouse");
         st.cfg.status.show(Symbol::Network, false);
-        st.cfg.status.show(Symbol::Sound, true);
-        assert!(!opens_quick(&st), "the one for sound has a page of its own");
-        st.cfg.status.show(Symbol::Sound, false);
         st.in_use.microphone = vec!["C:\\Recorder.exe".into()];
         assert_eq!((symbols(&st), opens_quick(&st)), (vec![Symbol::Microphone], false), "a program that listens does not do so for ever");
         assert_eq!(says(&st), "Recorder is listening");
@@ -1920,21 +1908,6 @@ mod tests {
         st.cfg.status.hidden = Symbol::ALL.to_vec();
         let time = size(&st, &sh, ctx, Island::Status).0;
         assert!(time > 40.0 && time < whole, "{time} {whole}");
-    }
-    #[test]
-    fn the_symbol_for_sound_leads_to_the_outputs() {
-        use super::*;
-        use crate::ui::tests::Easel;
-        let mut st = State::new(Default::default(), plain());
-        let ctx = Ctx { apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
-        let sh = smooth_compose::Gfx::fonts().unwrap();
-        let opens = |st: &State, q: Quick| {
-            let out = Easel::new().draw(st, ctx, size(st, &sh, ctx, Island::Status), |ui| draw(ui, Island::Status));
-            out.spots.iter().filter(|s| matches!(&s.act, Act::Toggle(What::Quick(to)) if *to == q)).count()
-        };
-        assert_eq!((opens(&st, Quick::Main), opens(&st, Quick::Sound)), (1, 1));
-        st.cfg.status.show(Symbol::Sound, false);
-        assert_eq!((opens(&st, Quick::Main), opens(&st, Quick::Sound)), (1, 0));
     }
     #[test]
     fn a_battery_stands_out_when_something_is_up() {

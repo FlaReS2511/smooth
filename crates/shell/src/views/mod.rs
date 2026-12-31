@@ -149,6 +149,18 @@ pub enum Change {
     Page,
 }
 
+/// Which way the pages of the quick settings move: 1 when one leads further, -1 on the way back.
+pub fn deeper(old: &What, new: &What) -> Option<f32> {
+    match (old, new) {
+        (What::Quick(a), What::Quick(b)) if a != b => match (a, b) {
+            (Quick::Main, _) => Some(1.0),
+            (_, Quick::Main) => Some(-1.0),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn change(old: &Key, new: &Key) -> Change {
     if old.shell != new.shell {
         Change::Page
@@ -315,6 +327,9 @@ mod tests {
         st.start_folder = Some(1);
         assert_eq!(change(&start, &key(&st, &What::Start, 0)), Change::InPlace);
         assert_eq!(change(&key(&st, &What::Quick(Quick::Main), 0), &key(&st, &What::Quick(Quick::Wifi), 0)), Change::Page);
+        let quick = |a, b| deeper(&What::Quick(a), &What::Quick(b));
+        assert_eq!((quick(Quick::Main, Quick::Sound), quick(Quick::Sound, Quick::Main)), (Some(1.0), Some(-1.0)));
+        assert_eq!((quick(Quick::Main, Quick::Main), quick(Quick::Wifi, Quick::Sound), deeper(&What::Home, &What::Quick(Quick::Main))), (None, None, None));
         assert_eq!(change(&key(&st, &What::Welcome(0), 0), &key(&st, &What::Welcome(1), 0)), Change::Page);
         assert_eq!(change(&home, &key(&st, &What::Settings(Page::General), 0)), Change::Page);
         let tip = |t: &str| What::Tip(t.into());

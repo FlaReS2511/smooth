@@ -3,7 +3,7 @@
 use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, go, scale, zoom};
+use smooth_compose::glass::{fade, fade_late, go, scale, zoom};
 use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
@@ -1148,6 +1148,11 @@ impl Page {
         }
         Ok(())
     }
+    /// Move sideways, in widths of the page: 1 is just out of sight on the right. The glass clips it. The offset belongs to
+    /// the formula that ties the page to the glass, so it is the anchor that moves.
+    fn slide(&self, motion: Motion, from: Option<f32>, to: f32) -> Result<()> {
+        go(&self.root, h!("AnchorPoint.X"), from.map(|f| -f), -to, motion.retreat(), Duration::ZERO)
+    }
     fn leave(&self, time: Duration) -> Result<()> {
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
         fade(&self.above, None, 0.0, time, Duration::ZERO)
@@ -1233,6 +1238,7 @@ impl Surface {
         let key = views::key(cx.st, what, cx.ctx.monitor);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
+        let way = views::deeper(&self.what, what).map(|d| if cx.st.rtl { -d } else { d });
         // The words of a bubble that stays where it is simply change.
         let stays = matches!(what, What::Tip(_)) && (self.rect.cx() - r.cx()).abs() < 1.0 && self.rect.y == r.y;
         if change == views::Change::InPlace && other && !stays && !views::flows(&self.what, what) {
@@ -1264,11 +1270,12 @@ impl Surface {
             };
             // Half a page must not stay behind.
             fill().inspect_err(|_| next.remove(&self.glass))?;
-            let out = cx.motion.content_out();
+            let way = way.filter(|_| !cx.motion.reduced);
+            let out = if way.is_some() { cx.motion.sinking() } else { cx.motion.content_out() };
             // The pages change places even if they do not move: one of them would stay for good.
-            let entered = next.enter(cx.motion, self.glass.anchor());
+            let entered = way.map_or_else(|| next.enter(cx.motion, self.glass.anchor()), |d| next.slide(cx.motion, Some(d), 0.0));
             let was = std::mem::replace(&mut self.page, next);
-            let left = was.leave(out);
+            let left = way.map_or_else(|| was.leave(out), |d| was.slide(cx.motion, None, -d).and_then(|_| fade_late(&was.root, 0.0, out, Duration::ZERO)));
             self.old.push((was, Instant::now() + out));
             entered.and(left)?;
         } else if sized || other || dirty & views::topics(what) != 0 {

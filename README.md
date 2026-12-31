@@ -6,8 +6,8 @@
 > **This is a modified copy** of [fursonek/smooth](https://github.com/fursonek/smooth), based on 0.7.1 and changed in December 2026. It is not
 > the official version. What is different:
 >
-> - **Sound output:** the speaker on the bar is a button of its own that opens the list of outputs and the volume of each app. It is also in the
->   menu of a right click on the bar.
+> - **Sound output:** a button beside the volume in the quick settings leads to the list of outputs and the volume of each app, as in
+>   Windows. It is also in the menu of a right click on the bar. The pages of the quick settings slide in and out.
 > - **Win over a program that runs as administrator** (many games): the Start menu of Windows no longer flashes before the one of Smooth, which
 >   also opens sooner. The first letters can get lost if you type at once.
 > - **Several screens:** each one can have its bar at the top or at the bottom, under *Settings → Bar → Settings for*. That helps when one screen

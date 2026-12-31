@@ -276,6 +276,8 @@ pub struct App {
     microphones: bool,
     /// What the network thread keeps an eye on.
     watched: net::Watch,
+    /// When the quick settings last asked how things are, for as long as they stay open.
+    quick_asked: Option<Instant>,
     timers: Vec<(Tick, Instant)>,
     /// What to show if no other song follows.
     next_track: Option<media::Track>,
@@ -488,6 +490,7 @@ impl App {
             switched: 0,
             microphones: false,
             watched: Default::default(),
+            quick_asked: None,
             timers: vec![],
             next_track: None,
             unsaved: Unsaved::default(),
@@ -1642,7 +1645,7 @@ impl App {
                 }
             }
             Msg::Screens(v) => {
-                if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
+                if st.screens != v && !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
                     st.screens = v;
                     self.dirty |= topic::SOUND;
                 }
@@ -2713,12 +2716,13 @@ impl App {
             // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
             let target = if matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
             let Some(bar) = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill))) else { return Some(s.anchor(&self.st)) };
-            let of = |target: &What| bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
-            // The symbol for sound may be the only one there.
-            let button = of(target).or_else(|| of(&what));
+            let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
         let fresh = self.panel() != Some(&what);
+        if !matches!(self.panel(), Some(What::Quick(_))) {
+            self.quick_asked = None;
+        }
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.cover();
@@ -2795,7 +2799,9 @@ impl App {
         if self.st.reads.is_none() && matches!(w, What::Clips | What::Shot | What::Home) {
             jobs::reads(&self.link);
         }
-        if matches!(w, What::Quick(Quick::Main | Quick::Tray) | What::Widget(Island::Tray)) {
+        // On the way back from one of its pages the answers are still good, and the slide has the processor for itself.
+        let known = matches!(w, What::Quick(Quick::Main)) && self.quick_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+        if !known && matches!(w, What::Quick(Quick::Main | Quick::Tray) | What::Widget(Island::Tray)) {
             tray::ask_again();
         }
         match w {
@@ -2824,22 +2830,25 @@ impl App {
             }
             What::Quick(q) => {
                 let _ = self.to.power.send(power::Pick::Refresh);
-                let _ = self.to.light.send(power::Cmd::Refresh);
                 match q {
                     Quick::Wifi | Quick::Bluetooth => {
                         self.forget_password();
                         self.after(Tick::Rescan, 0);
                     }
+                    Quick::Main if known => {}
                     Quick::Main => {
+                        self.quick_asked = Some(Instant::now());
+                        let _ = self.to.light.send(power::Cmd::Refresh);
                         self.look_for_drives();
                         self.st.all_dark = util::all_dark();
                         // Until it is written down, our own change is the newer one.
                         if !self.waiting(Tick::Night) {
                             self.st.night = os::night::get();
                         }
-                        let _ = self.to.net.send(net::Cmd::Refresh);
-                        // The tile names the one that is connected.
-                        let _ = self.to.net.send(net::Cmd::Devices);
+                        // The tile names the one that is connected. Asking for the devices takes longer than all the rest, and
+                        // brings the news of the network, too.
+                        let devices = self.st.cfg.quick.tiles.contains(&Tile::Bluetooth);
+                        let _ = self.to.net.send(if devices { net::Cmd::Devices } else { net::Cmd::Refresh });
                     }
                     _ => {}
                 }
