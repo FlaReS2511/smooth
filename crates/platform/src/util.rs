@@ -585,6 +585,10 @@ pub fn ancestry(pid: u32) -> Vec<u32> {
     }
     out
 }
+/// Programs started from here listen to Ctrl+C, even if whoever started Smooth did not want it to: that is handed down.
+pub fn hear_ctrl_c() {
+    let _ = unsafe { windows::Win32::System::Console::SetConsoleCtrlHandler(None, false) };
+}
 /// SHA-256 in small hexadecimal letters; empty if Windows cannot say.
 pub fn sha256(b: &[u8]) -> String {
     use windows::Win32::Security::Cryptography::*;

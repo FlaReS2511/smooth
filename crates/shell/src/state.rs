@@ -43,6 +43,8 @@ pub enum What {
     Clips,
     /// A conversation with Claude.
     Chat,
+    /// A shell for whatever has to be typed.
+    Terminal,
     /// The screenshot that was just taken.
     Shot,
     /// A new version, and what is new in it.
@@ -408,6 +410,10 @@ pub enum Act {
     /// Enough of this answer.
     ChatStop,
     ChatNew,
+    /// End the shell, and what runs in it.
+    TermEnd,
+    /// Run that line in the shell, where one can see it.
+    Run(String),
     /// Work in this folder. `None`: choose one first.
     ChatFolder(Option<String>),
     ChatModel(String),
@@ -733,6 +739,8 @@ pub struct State {
     pub told_until: Option<Instant>,
     /// The screen where a panel is open in the place an upright pill would lie down in.
     pub no_place: Cell<Option<isize>>,
+    /// The pill waits in the corner, as Claude works and nobody looks.
+    pub corner: bool,
     /// The words of the song that plays. None of them can be known, too; `None` means nobody has said yet.
     pub lyrics: Option<Arc<[Line]>>,
     /// The brightness, 0–1, after its keys were pressed, and until when the pill shows it.
@@ -772,6 +780,10 @@ pub struct State {
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
     pub chat: smooth_core::chat::Chat,
+    /// The shell, once somebody has opened it.
+    pub term: Option<crate::term::Terminal>,
+    /// It is shown in the chat.
+    pub dock: bool,
     pub field: Option<Field>,
     pub results: Vec<Hit>,
     pub start_folder: Option<u32>,
@@ -940,6 +952,7 @@ impl State {
             song_until: None,
             told_until: None,
             no_place: Cell::new(None),
+            corner: false,
             lyrics: None,
             light: None,
             hint: None,
@@ -970,6 +983,8 @@ impl State {
             month: false,
             drafts: Default::default(),
             chat: Default::default(),
+            term: None,
+            dock: false,
             field: None,
             results: vec![],
             start_folder: None,
@@ -1369,9 +1384,17 @@ impl State {
             self.pill_rest()
         }
     }
+    /// There is a shell in the chat.
+    pub fn docked(&self) -> bool {
+        self.dock && self.term.is_some()
+    }
+    /// The command that runs in the shell.
+    pub fn running(&self) -> Option<&str> {
+        self.term.as_ref().filter(|t| t.running()).and_then(|t| t.task.as_ref()).map(|t| if t.line.is_empty() { "Running" } else { &t.line })
+    }
     /// What it shows when nothing has just happened. That can last for hours.
     pub fn pill_rest(&self) -> Pill {
-        if self.chat.busy {
+        if self.chat.busy || self.running().is_some() {
             Pill::Chat
         } else if self.timer.is_some() {
             Pill::Timer

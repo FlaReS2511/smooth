@@ -76,6 +76,9 @@ pub fn run(args: &[String]) -> Result<()> {
         if name == "menu-fonts" {
             st.fonts = gfx.shared.families();
         }
+        if name == "spark" {
+            return sparks(&gfx, &st, args.get(1).map_or("out.png", |s| s.as_str()), scale);
+        }
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
             let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && smooth_core::i18n::find(a).is_none() && !a.contains('=')).collect();
@@ -289,12 +292,23 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
             What::Update
         }
-        "chat" | "chat-empty" | "chat-asks" | "chat-question" | "pill-chat" | "pill-chat-asks" => {
+        "chat" | "chat-empty" | "chat-asks" | "chat-question" | "chat-terminal" | "pill-chat" | "pill-chat-asks" | "pill-terminal" => {
             use smooth_core::chat::{hear, Said};
             let ask = |tool: &str, input: &str, more: &str| {
                 hear(&format!(r#"{{"type":"control_request","request_id":"r","request":{{"subtype":"can_use_tool","tool_name":"{tool}","input":{input}{more}}}}}"#)).remove(0)
             };
-            if name != "chat-empty" {
+            if name.ends_with("terminal") {
+                // A real one, for a moment.
+                let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+                let grid = views::terminal::grid(st, &Gfx::fonts().unwrap(), ctx, &What::Chat);
+                if let Ok(mut t) = crate::term::Terminal::start(1, grid, std::env::temp_dir(), |_| {}) {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    t.run("ping -n 60 127.0.0.1");
+                    std::thread::sleep(Duration::from_millis(3500));
+                    (st.term, st.dock) = (Some(t), true);
+                }
+            }
+            if name != "chat-empty" && name != "pill-terminal" {
                 st.chat.folder = r"C:\Code\notes".into();
                 (st.chat.model, st.chat.effort) = ("opus".into(), "high".into());
                 st.chat.ask("Sửa lỗi ở trang cài đặt rồi chạy test nhé");
@@ -302,6 +316,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 for s in ["Look for settings", "Read settings.rs", "Read page.rs", "Read app.rs", "Edit settings.rs"] {
                     st.chat.take(1, Said::Step(s.into()));
                 }
+            }
+            if name == "chat-terminal" {
+                st.chat.take(1, Said::Text("Chạy lệnh này để xem mạng có ổn không:\n```powershell\nping -n 60 127.0.0.1\n```\nXong thì bảo mình nhé.".into()));
+                st.chat.take(1, Said::End(None));
             }
             if name.ends_with("asks") {
                 let rules = r#","permission_suggestions":[{"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"cargo test *"}]}]"#;
@@ -819,6 +837,26 @@ fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
     p.stroke(r, radius, if st.pal.edge.is_some() { 2.0 } else { 1.0 }, st.pal.rim.0);
 }
 
+/// Every picture of the mark of Claude, one mood below the other: large, and as small as on the bar.
+fn sparks(gfx: &Rc<Gfx>, st: &State, out: &str, scale: f32) -> Result<()> {
+    use views::spark::{colour, paint, pictures, Mood};
+    let all = [Mood::Thinking, Mood::Working, Mood::Waiting, Mood::Done].map(|m| pictures(m).0);
+    let (side, small) = (100.0, 40.0);
+    let (w, h) = (all.iter().map(|m| m.len()).max().unwrap_or(0) as f32 * side, all.len() as f32 * (side + small));
+    let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+    let bgra = gfx.offscreen(pw, ph, scale, |p| {
+        p.fill(rect(0.0, 0.0, w, h), 0.0, st.pal.solid);
+        for (y, mood) in all.iter().enumerate() {
+            for (x, pose) in mood.iter().enumerate() {
+                let (x, y) = (x as f32 * side, y as f32 * (side + small));
+                paint(p, rect(x, y, side, side).center(80.0, 80.0), pose, colour(&st.pal));
+                paint(p, rect(x, y + side, side, small).center(20.0, 20.0), pose, colour(&st.pal));
+            }
+        }
+    })?;
+    os::image::save_png(std::path::Path::new(out), &Pixels { w: pw, h: ph, bgra })
+}
+
 /// One view the way the compositor would show it.
 pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f32) -> Out {
     let mut out = Out::default();
@@ -836,8 +874,8 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
                 b.draw(p, b.place(s.r));
             }
         }
-        if let Some(r) = out.spark {
-            crate::views::marks::draw(p, "claude", r, crate::views::marks::CLAUDE);
+        if let Some((r, mood)) = out.spark {
+            views::spark::still(p, r, mood, views::spark::colour(&st.pal));
         }
         if let Some((r, c)) = out.wave {
             for i in 0..5 {
@@ -845,7 +883,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
                 p.fill(rect(r.x + i as f32 * 5.6, r.cy() - h / 2.0, 3.4, h), 1.7, c);
             }
         }
-        for (r, t, s) in out.marquee.iter().chain(&out.verse).chain(&out.shimmer) {
+        for (r, t, s) in out.marquee.iter().chain(&out.verse) {
             p.mirror(st.rtl);
             p.text(t, if st.rtl { r.mirror(p.size.0) } else { *r }, *s);
             p.mirror(false);

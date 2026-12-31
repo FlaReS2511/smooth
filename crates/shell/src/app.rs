@@ -30,7 +30,7 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
-use smooth_platform::{audio, badges, keyboard, keys, media, net, notify, power, stats, taskbar, tray, util, vault, wins};
+use smooth_platform::{audio, badges, clipboard, keyboard, keys, media, net, notify, power, stats, taskbar, tray, util, vault, wins};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -100,6 +100,8 @@ pub enum Tick {
     Rested,
     /// Icons that blinked may have stopped.
     Blinks,
+    /// The shell has something new to show.
+    Term,
     /// What was plugged in has had time to get its letter.
     Drives,
     Reveal,
@@ -286,6 +288,8 @@ pub struct App {
     /// The screen on which it was asked. The pill stays there while it works.
     chat_on: isize,
     models_asked: bool,
+    /// How many shells there have been.
+    shells: u32,
     timers: Vec<(Tick, Instant)>,
     /// What to show if no other song follows.
     next_track: Option<media::Track>,
@@ -503,6 +507,7 @@ impl App {
             chat_to: None,
             chat_on: 0,
             models_asked: false,
+            shells: 0,
             timers: vec![],
             next_track: None,
             unsaved: Unsaved::default(),
@@ -698,6 +703,8 @@ impl App {
                 self.check_tray();
             }
             self.tell();
+            self.corner();
+            self.shell_fits();
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
@@ -726,6 +733,101 @@ impl App {
         if news != self.told {
             self.st.told_until = news.is_some().then(|| Instant::now() + TOLD);
             self.told = news;
+        }
+    }
+
+    /// Once the chat is closed the pill waits for Claude in the corner, until it is done and has said so. The panel opens again where the pill is.
+    fn corner(&mut self) {
+        let news = || self.st.toast.as_ref().is_some_and(|t| t.to == To::Chat && t.until > Instant::now());
+        let corner = match self.panel() {
+            Some(What::Chat) => self.st.corner,
+            // It needs the room there.
+            Some(What::Terminal) => true,
+            _ => self.st.chat.busy || self.st.running().is_some() || news(),
+        };
+        if std::mem::replace(&mut self.st.corner, corner) != corner {
+            self.dirty |= topic::PILL | topic::VIEW;
+        }
+    }
+
+    /// While the terminal is open there is a shell in it, with as many letters as fit.
+    pub fn shell_fits(&mut self) {
+        let Some(what) = self.panel().filter(|w| **w == What::Terminal || **w == What::Chat && self.st.dock).cloned() else { return };
+        let Some(ctx) = self.shown.panel.as_ref().and_then(|p| self.screen(p.monitor)).map(|s| s.ctx) else { return };
+        let size = views::terminal::grid(&self.st, &self.gfx.shared, ctx, &what);
+        let awake = self.active && (what == What::Terminal || self.st.field.is_none());
+        if let Some(t) = &mut self.st.term {
+            if std::mem::replace(&mut t.awake, awake) != awake {
+                self.dirty |= topic::TERM;
+            }
+            return t.resize(size);
+        }
+        self.shells += 1;
+        let (run, link) = (self.shells, self.link.clone());
+        let home = || std::env::var_os("USERPROFILE").map_or_else(util::data_dir, Into::into);
+        let dir = Some(&self.st.chat.folder).filter(|f| !f.is_empty()).map_or_else(home, |f| f.into());
+        match crate::term::Terminal::start(run, size, dir, move |n| link.send(Msg::Term(run, n))) {
+            Ok(t) => self.st.term = Some(t),
+            Err(e) => {
+                self.st.dock = false;
+                self.close(true);
+                self.say(views::terminal::TITLE, &e.to_string());
+            }
+        }
+    }
+    /// Whether that panel shows the shell. It then stays open beside other windows, for somebody who watches.
+    pub fn has_shell(&self, w: &What) -> bool {
+        *w == What::Terminal || *w == What::Chat && self.st.docked()
+    }
+    /// What was started has ended. Whoever does not see that is told.
+    fn shell_done(&mut self) {
+        self.dirty |= topic::VIEW | topic::PILL;
+        let Some(k) = self.st.term.as_ref().and_then(|t| t.task.clone()).filter(|_| !self.quiet() && !self.panel().is_some_and(|w| self.has_shell(w))) else { return };
+        use crate::term::How;
+        self.say_long(
+            if k.how == How::Done {
+                "Done"
+            } else if k.how == How::Stopped {
+                "Stopped"
+            } else {
+                "It did not work"
+            },
+            &k.line,
+            To::Chat,
+        );
+        if let Some(t) = &mut self.st.toast {
+            t.note.app = views::terminal::TITLE.into();
+        }
+    }
+    fn shell_says(&mut self, run: u32, n: crate::term::News) {
+        let open = self.panel().is_some_and(|w| self.has_shell(w));
+        let Some(t) = self.st.term.as_mut().filter(|t| t.run == run) else { return };
+        use crate::term::News;
+        match n {
+            // Nobody sees it: opening it paints everything.
+            News::Changed if !open => {}
+            // Much is written in many pieces.
+            News::Changed => self.after(Tick::Term, 16),
+            News::Title(s) => {
+                let over = t.titled(s);
+                self.dirty |= topic::TERM;
+                if over {
+                    self.shell_done();
+                }
+            }
+            News::Copy(s) => {
+                clipboard::write(self.host, &clipboard::Clip::Text(s));
+            }
+            News::End => {
+                self.st.term = None;
+                self.st.dock = false;
+                self.dirty |= topic::VIEW | topic::PILL;
+                if self.panel() == Some(&What::Terminal) {
+                    self.close(true);
+                } else if self.panel() == Some(&What::Chat) {
+                    self.set_field(Some(Field::Chat));
+                }
+            }
         }
     }
 
@@ -1160,6 +1262,7 @@ impl App {
             // Not while Explorer still has a screen to go.
             Tick::Rooms if !taskbar::calm(Duration::from_millis(100)) => self.after(Tick::Rooms, 100),
             Tick::Rooms => self.rooms.follow(),
+            Tick::Term => self.dirty |= topic::TERM,
             Tick::Drives => self.look_for_drives(),
             Tick::Trim => {
                 if self.shown.panel.is_none() {
@@ -1202,6 +1305,9 @@ impl App {
                     return;
                 }
                 self.active = on;
+                if self.st.term.is_some() {
+                    self.dirty |= topic::TERM;
+                }
                 if self.tray_menu.is_some() {
                     self.tray_foreground(false);
                     return;
@@ -1213,7 +1319,7 @@ impl App {
                 // Clicking anywhere else closes what is open. If it is on another screen, the keyboard has only gone there.
                 let here = |p: &Option<Panel>| p.as_ref().is_some_and(|p| self.screen(p.monitor).is_none_or(|s| s.input == h));
                 // What is in the middle of the screen is a window of its own, and stays next to the others.
-                if !on && !self.soft && here(&self.shown.panel) && !self.panel().is_some_and(in_the_middle) {
+                if !on && !self.soft && here(&self.shown.panel) && !self.panel().is_some_and(|w| in_the_middle(w) || self.has_shell(w)) {
                     self.close(false);
                 } else if !on {
                     if here(&self.shown.menu) {
@@ -1908,6 +2014,7 @@ impl App {
             Msg::Chat(run, said) => {
                 self.chat_heard(run, said);
             }
+            Msg::Term(run, n) => self.shell_says(run, n),
             Msg::ChatModels(m) => {
                 st.chat.models = m;
                 self.chat_changed();
@@ -3379,7 +3486,13 @@ impl App {
         self.chat_to = Some(to);
         self.chat_on = self.shown.panel.as_ref().map_or(self.chat_on, |p| p.monitor);
         let link = self.link.clone();
-        util::thread("chat", move || crate::ask::chat(&job, &more, |said| link.send(Msg::Chat(run, said))));
+        let (tell, said) = std::sync::mpsc::channel();
+        util::thread("words", move || crate::ask::pace(said, |s| link.send(Msg::Chat(run, s))));
+        util::thread("chat", move || {
+            crate::ask::chat(&job, &more, |s| {
+                let _ = tell.send(s);
+            })
+        });
         self.chat_changed();
     }
     pub fn chat_say(&mut self, answer: Option<String>) {

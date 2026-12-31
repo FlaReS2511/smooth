@@ -53,6 +53,8 @@ pub struct Shared {
     dwrite: IDWriteFactory,
     old_icons: bool,
     formats: RefCell<HashMap<Key, IDWriteTextFormat>>,
+    /// Letters that are all equally wide, by size and whether they are bold.
+    even: RefCell<HashMap<(u32, bool), IDWriteTextFormat>>,
     family: RefCell<(HSTRING, HSTRING)>,
     /// The language of the texts. It decides which typeface stands in for signs that the chosen one does not have.
     locale: RefCell<HSTRING>,
@@ -83,6 +85,7 @@ impl Shared {
                 widths: Default::default(),
                 cut: Default::default(),
                 formats: Default::default(),
+                even: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
                 locale: Default::default(),
                 zero: Cell::new('0'),
@@ -182,6 +185,48 @@ impl Shared {
             Ok(f)
         }
     }
+    /// The typeface of a terminal. The first one comes with Windows 11, the other one is older than Windows 10.
+    fn even(&self, size: f32, bold: bool) -> Result<IDWriteTextFormat> {
+        let key = ((size * 100.0) as u32, bold);
+        if let Some(f) = self.even.borrow().get(&key) {
+            return Ok(f.clone());
+        }
+        let name = if self.has_family("Cascadia Mono") { h!("Cascadia Mono") } else { h!("Consolas") };
+        let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+        let f = unsafe {
+            let f = self.dwrite.CreateTextFormat(name, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &*self.locale.borrow())?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            f
+        };
+        self.even.borrow_mut().insert(key, f.clone());
+        Ok(f)
+    }
+    fn even_line(&self, text: &str, size: f32, bold: bool) -> Result<IDWriteTextLayout> {
+        let f = self.even(size, bold)?;
+        unsafe { self.dwrite.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(), &f, 1e5, 1e5) }
+    }
+    fn code(&self, text: &str, size: f32, w: f32) -> Result<IDWriteTextLayout> {
+        let l = self.even_line(text, size, false)?;
+        unsafe {
+            l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            l.SetMaxWidth(w)?;
+        }
+        Ok(l)
+    }
+    /// How high code gets in lines of this width.
+    pub fn code_height(&self, text: &str, size: f32, w: f32) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        self.code(text, size, w).and_then(|l| unsafe { l.GetMetrics(&mut m) }).map_or(0.0, |_| m.height.ceil())
+    }
+    /// How wide and how high a letter of a terminal is.
+    pub fn cell(&self, size: f32) -> (f32, f32) {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // Many, so that no rounding adds up along a line.
+        match self.even_line(&"0".repeat(100), size, false).and_then(|l| unsafe { l.GetMetrics(&mut m) }) {
+            Ok(()) => (m.widthIncludingTrailingWhitespace / 100.0, m.height.ceil()),
+            Err(_) => (size * 0.6, (size * 1.3).ceil()),
+        }
+    }
     fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> Result<IDWriteTextLayout> {
         unsafe {
             let f = self.format(size, weight, Align::Left, wrap.is_some(), false, false)?;
@@ -210,6 +255,14 @@ impl Shared {
             w.insert(key, out);
         }
         out
+    }
+    /// Where the letter behind the first `at` bytes of a wrapped paragraph stands: its left edge, the top of its line, and how high that is.
+    pub fn spot_in(&self, text: &str, size: f32, weight: u16, wrap: f32, at: usize) -> Option<(f32, f32, f32)> {
+        let before = text.get(..at)?.encode_utf16().count() as u32;
+        let l = self.layout(&shown(text, self.zero.get(), false), size, weight, Some(wrap)).ok()?;
+        let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        unsafe { l.HitTestTextPosition(before, false, &mut x, &mut y, &mut m) }.ok()?;
+        Some((x, y, m.height))
     }
     /// How far below the middle of the line its letters stand.
     pub fn baseline(&self, text: &str, size: f32, weight: u16) -> f32 {
@@ -583,6 +636,19 @@ impl<'a> Painter<'a> {
             self.dc.DrawTextLayout(v2(at.x, at.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | clip);
         }
     }
+    /// Code, broken into lines as wide as `a`. It is read from the left in every language.
+    pub fn code(&self, s: &str, a: Rect, size: f32, col: Color) {
+        let a = self.at(a);
+        if let (Some(b), Ok(l)) = (self.brush(col), self.gfx.shared.code(s, size, a.w)) {
+            unsafe { self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
+        }
+    }
+    /// Letters of a terminal, from their top left corner. They stay as they are, whatever the language.
+    pub fn mono(&self, s: &str, (x, y): (f32, f32), size: f32, bold: bool, col: Color) {
+        if let (Some(b), Ok(l)) = (self.brush(col), self.gfx.shared.even_line(s, size, bold)) {
+            unsafe { self.dc.DrawTextLayout(v2(x, y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
+        }
+    }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
         self.gfx.shared.measured(s, size, weight, None, self.zero()).0
     }
@@ -692,6 +758,12 @@ impl<'a> Painter<'a> {
             self.seen = s;
             unsafe { self.dc.PopAxisAlignedClip() }
         }
+    }
+    /// Take away what has been painted there.
+    pub fn wipe(&mut self, a: Rect) {
+        self.clip(a);
+        unsafe { self.dc.Clear(None) }
+        self.unclip();
     }
     /// Black pixels of a rounded, blurred box: the shadow texture.
     pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {

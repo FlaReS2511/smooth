@@ -47,6 +47,8 @@ pub enum Grab {
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
     Text(Field, Slot),
+    /// Letters of the terminal.
+    Cells(Slot),
     /// A list by the mark at its edge, and how far down the mark.
     Scroll(Slot, f32),
     /// An app being moved along the bar, by its picture.
@@ -276,6 +278,10 @@ impl App {
             Grab::Text(f, slot) => {
                 let (f, slot) = (*f, *slot);
                 self.place_caret(n, slot, f, x, true);
+            }
+            Grab::Cells(slot) => {
+                let slot = *slot;
+                self.choose_cells(n, slot, x, y, false);
             }
             Grab::Scroll(slot, d) => {
                 let (slot, d) = (*slot, *d);
@@ -694,6 +700,25 @@ impl App {
             self.grab = Grab::Scroll(slot, d);
             return self.scroll_to(n, slot, y - d);
         }
+        if self.screens[n].surface(slot).is_some_and(|s| self.has_shell(&s.what)) {
+            // It stays open while another window has the keyboard.
+            if wins::foreground() != h {
+                self.keep_open(h);
+            }
+            if place.is_none() && self.cell_at(n, slot, x, y, false).is_some() {
+                // From now on it gets what is typed.
+                self.set_field(None);
+                match button {
+                    Button::Left if self.choose_cells(n, slot, x, y, true) => {
+                        win::capture(Some(h));
+                        self.grab = Grab::Cells(slot);
+                    }
+                    Button::Right => self.shell_paste(),
+                    _ => {}
+                }
+                return;
+            }
+        }
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             if slot == Slot::Sheet && button == Button::Left && matches!(self.screens[n].surface(Slot::Sheet).map(|s| &s.what), Some(What::Settings(_))) {
                 self.resume_tray_input(h);
@@ -904,7 +929,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Tray => self.drop_tray(true),
-            Grab::Text(..) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside => {}
+            Grab::Text(..) | Grab::Cells(_) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside => {}
         }
     }
 
@@ -1159,6 +1184,17 @@ impl App {
             }
             return;
         }
+        if let Some((x, y)) = self.cell_at(n, slot, x, y, false) {
+            self.turned += turn.delta;
+            // Three lines for each notch, as elsewhere.
+            let lines = self.turned / 40;
+            self.turned -= lines * 40;
+            if let Some(t) = self.st.term.as_ref().filter(|_| lines != 0) {
+                t.wheel(lines, x, y);
+                self.dirty |= topic::TERM;
+            }
+            return;
+        }
         let leaves = self.screens[n].surface(slot).filter(|s| s.page.out.leaves.zip(s.local(x, y)).is_some_and(|(r, (x, y))| r.contains(x, y)));
         if let Some(whole) = leaves.map(|s| s.what == What::Calendar || self.st.month) {
             self.turned += turn.delta;
@@ -1254,6 +1290,66 @@ impl App {
         self.st.hush();
         self.st.light = Some((percent as f32 / 100.0, Instant::now() + LEVEL));
         self.dirty |= topic::PILL;
+    }
+
+    // The terminal.
+
+    /// Which of its cells is there, with the part of it. `far`: also beside them.
+    fn cell_at(&self, n: usize, slot: Slot, x: f32, y: f32, far: bool) -> Option<(f32, f32)> {
+        let s = self.screens[n].surface(slot)?;
+        let (r, (w, h)) = s.page.out.cells?;
+        let (x, y) = (x - s.rect.x, y - s.rect.y);
+        (far || r.contains(x, y)).then_some(((x - r.x) / w, (y - r.y) / h))
+    }
+    fn choose_cells(&mut self, n: usize, slot: Slot, x: f32, y: f32, begin: bool) -> bool {
+        let Some(((x, y), t)) = self.cell_at(n, slot, x, y, !begin).zip(self.st.term.as_ref()) else { return false };
+        t.choose(x, y, begin);
+        self.dirty |= topic::TERM;
+        true
+    }
+    /// Whether what is typed goes to the shell.
+    fn at_the_shell(&self) -> bool {
+        self.shown.menu.is_none() && self.st.field.is_none() && self.st.term.is_some() && self.panel().is_some_and(|w| self.has_shell(w))
+    }
+    fn shell_copy(&mut self) -> bool {
+        let chosen = self.st.term.as_ref().and_then(|t| t.take_chosen());
+        self.dirty |= topic::TERM;
+        chosen.map(|s| clipboard::write(self.link_host(), &clipboard::Clip::Text(s))).is_some()
+    }
+    fn shell_paste(&mut self) {
+        if let (Some(t), Some(s)) = (&self.st.term, clipboard::read_text(self.link_host())) {
+            t.paste(&s);
+        }
+    }
+    fn shell_key(&mut self, k: VIRTUAL_KEY) {
+        let held = crate::term::Held { ctrl: win::held(VK_CONTROL), shift: win::held(VK_SHIFT), alt: win::held(VK_MENU) };
+        self.show_focus(None);
+        self.key_used = match k {
+            VK_W if held.ctrl && held.shift => {
+                self.close(true);
+                true
+            }
+            VK_INSERT if held.shift => {
+                self.shell_paste();
+                true
+            }
+            VK_INSERT if held.ctrl => self.shell_copy(),
+            k => self.st.term.as_ref().is_some_and(|t| t.key(k, held)),
+        };
+        self.dirty |= topic::TERM;
+    }
+    fn shell_letter(&mut self, c: char) {
+        match c {
+            // Ctrl+C and Ctrl+V. The first one stops what runs when there is nothing to copy.
+            '\u{3}' if self.shell_copy() => {}
+            '\u{16}' => self.shell_paste(),
+            c => {
+                if let Some(t) = &mut self.st.term {
+                    t.letter(c);
+                    self.dirty |= topic::TERM | topic::PILL;
+                }
+            }
+        }
     }
 
     // Text.
@@ -1357,6 +1453,18 @@ impl App {
         if self.shown.menu.is_some() {
             return;
         }
+        if self.at_the_shell() {
+            let Some(t) = &mut self.st.term else { return };
+            t.preedit = match &ime {
+                win::Ime::Preedit(s, _) => s.clone(),
+                _ => String::new(),
+            };
+            if let win::Ime::Commit(s) = &ime {
+                t.text(s);
+            }
+            self.dirty |= topic::TERM;
+            return;
+        }
         if self.st.field.is_none() {
             self.set_field(self.home_field());
         }
@@ -1385,6 +1493,12 @@ impl App {
         }
     }
     pub fn typed(&mut self, c: char) {
+        if self.at_the_shell() {
+            if !self.key_used {
+                self.shell_letter(c);
+            }
+            return;
+        }
         if self.key_used || c.is_control() || win::held(VK_CONTROL) && !win::held(VK_MENU) {
             return;
         }
@@ -1438,6 +1552,9 @@ impl App {
         }
         if self.composing() {
             return;
+        }
+        if self.at_the_shell() {
+            return self.shell_key(k);
         }
         let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
         if self.shown.panel.is_none() && self.shown.menu.is_none() {
@@ -1756,7 +1873,7 @@ impl App {
                 }
             }
         }
-        if self.st.field.is_some() {
+        if self.st.field.is_some() || self.at_the_shell() {
             if let Some((n, slot)) = self.front() {
                 let s = &self.screens[n];
                 if let Some(r) = s.surface(slot).and_then(|f| Some(f.page.caret()?.offset(f.rect.x, f.rect.y))) {

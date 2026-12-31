@@ -2,7 +2,7 @@
 //! grid of 240. The names and logos belong to the services.
 use crate::ui::Ui;
 use smooth_compose::Painter;
-use smooth_core::color::Color;
+use smooth_core::color::{rgb, Color};
 use smooth_core::Rect;
 
 /// Words in the name of a service, and its outlines: `x y x y;x y`.
@@ -84,8 +84,11 @@ fn outlines(mark: &str, size: f32) -> Vec<Vec<(f32, f32)>> {
     };
     mark.split(';').map(points).collect()
 }
-/// The colour Claude is known by.
-pub const CLAUDE: Color = Color { r: 0.85, g: 0.47, b: 0.34, a: 1.0 };
+/// The colour Claude is known by, and its mark, which is a single outline.
+pub const CLAUDE: Color = rgb(0xd97757);
+pub fn claude(size: f32) -> Vec<(f32, f32)> {
+    outlines(MARKS[0].1, size).swap_remove(0)
+}
 /// The mark of a service, or its first letter.
 pub fn draw(p: &Painter, maker: &str, r: Rect, col: Color) {
     match known(maker) {
@@ -111,5 +114,6 @@ mod tests {
     fn services_are_known_by_their_names() {
         assert!(["Claude", "OpenAI API", "GitHub Copilot", "Mistral Vibe", "DeepSeek"].iter().all(|m| known(m).is_some()));
         assert!(known("Budget").is_none() && known("").is_none());
+        assert_eq!(known("Claude"), Some(MARKS[0].1));
     }
 }

@@ -425,9 +425,72 @@ pub fn folder_name(folder: &str) -> &str {
     }
 }
 
+/// A piece of an answer: words, or what stands between two lines of backticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece<'a> {
+    /// Where it begins in the answer.
+    pub at: usize,
+    pub text: &'a str,
+    /// The language of code, if it has one.
+    pub code: Option<&'a str>,
+    /// More of it may come.
+    pub open: bool,
+}
+impl Piece<'_> {
+    /// Whether it is one line that a PowerShell can run as it is.
+    pub fn runs(&self) -> bool {
+        let shell = self.code.is_some_and(|l| ["powershell", "pwsh", "ps1", "shell"].iter().any(|s| l.eq_ignore_ascii_case(s)));
+        shell && !self.open && !self.text.is_empty() && !self.text.contains(char::is_control)
+    }
+}
+pub fn pieces(answer: &str) -> Vec<Piece<'_>> {
+    let mut all = vec![];
+    let mut add = |from: usize, to: usize, code: Option<&'_ str>, open: bool| {
+        let raw = &answer[from..to];
+        // The first line of code may be indented.
+        let text = if code.is_some() { raw.trim_end().trim_start_matches(['\r', '\n']) } else { raw.trim() };
+        if !text.is_empty() {
+            let code = code.map(|c| &answer[c.as_ptr() as usize - answer.as_ptr() as usize..][..c.len()]);
+            all.push(Piece { at: text.as_ptr() as usize - answer.as_ptr() as usize, text, code, open });
+        }
+    };
+    let (mut from, mut code, mut at) = (0, None, 0);
+    for line in answer.split_inclusive('\n') {
+        let end = at + line.len();
+        if let Some(rest) = line.trim().strip_prefix("```") {
+            match code {
+                Some(_) if rest.is_empty() => {
+                    add(from, at, code, false);
+                    (from, code) = (end, None);
+                }
+                None if !rest.contains('`') => {
+                    add(from, at, None, false);
+                    (from, code) = (end, Some(rest.split_whitespace().next().unwrap_or("")));
+                }
+                _ => {}
+            }
+        }
+        at = end;
+    }
+    add(from, answer.len(), code, code.is_some());
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn code_is_told_from_words() {
+        let see = |t: &'static str| pieces(t).into_iter().map(|p| (p.at, p.text, p.code, p.runs())).collect::<Vec<_>>();
+        assert_eq!(see("Chạy:\n\n```powershell\ncargo test\n```\nXong."), [(0, "Chạy:", None, false), (23, "cargo test", Some("powershell"), true), (38, "Xong.", None, false)]);
+        // While it is written it cannot run, nor can more than a line, or something else.
+        assert_eq!(see("```powershell\ncargo te"), [(14, "cargo te", Some("powershell"), false)]);
+        assert_eq!(see("```powershell"), []);
+        assert_eq!(see("```powershell\na\nb\n```"), [(14, "a\nb", Some("powershell"), false)]);
+        assert_eq!(see("```rust\n  x\n```"), [(8, "  x", Some("rust"), false)]);
+        assert_eq!(see("Say ```x``` here"), [(0, "Say ```x``` here", None, false)]);
+        assert_eq!(see("  "), []);
+    }
 
     #[test]
     fn a_question_stays_on_one_line() {

@@ -178,6 +178,7 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             }
             if st.cfg.ai.chat {
                 v.push(i(g::EDIT, super::chat::TITLE, Act::Open(What::Chat)));
+                v.push(i(g::CODE, super::terminal::TITLE, Act::Open(What::Terminal)));
             }
             v.extend([
                 i(g::SPEAKER, tr("Sound"), Act::Open(What::Quick(Quick::Sound))),

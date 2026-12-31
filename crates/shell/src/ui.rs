@@ -1,6 +1,7 @@
 //! The controls. A view is a function that draws itself and says what can be clicked;
 //! anything that has to move is declared here and carried out by the compositor.
 use crate::state::*;
+use crate::views::spark::Mood;
 use smooth_compose::reading::starts_rtl;
 use smooth_compose::{Align, Bitmap, Painter, TextStyle};
 use smooth_core::color::{Color, Palette};
@@ -99,6 +100,7 @@ pub mod g {
     pub const CAST: char = '\u{EC15}';
     pub const PICKER: char = '\u{EF3C}';
     pub const ACCESS: char = '\u{E776}';
+    pub const ENLARGE: char = '\u{E740}';
     pub const EDIT: char = '\u{E70F}';
     pub const QR: char = '\u{ED14}';
     pub const KEY: char = '\u{E8D7}';
@@ -238,6 +240,8 @@ pub struct Out {
     pub day: Option<(Rect, f32)>,
     /// Where the wheel turns the leaves of the calendar.
     pub leaves: Option<Rect>,
+    /// The letters of a terminal, and how large one is.
+    pub cells: Option<(Rect, (f32, f32))>,
     pub caret: Option<Rect>,
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
@@ -246,13 +250,16 @@ pub struct Out {
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,
-    /// The mark of Claude while it works, and what it does.
-    pub spark: Option<Rect>,
-    pub shimmer: Option<(Rect, String, TextStyle)>,
+    /// The mark of Claude, and what goes on.
+    pub spark: Option<(Rect, Mood)>,
     /// A line that changes now and then, as the words of a song do: each gives way to the next.
     pub verse: Option<(Rect, String, TextStyle)>,
+    /// A light of this colour passes over that line, again and again.
+    pub shine: Option<Color>,
     /// What belongs in the middle of the scrolled part.
     pub centre: Option<Rect>,
+    /// Where begins what was not there before: the rest of a line, and all below it.
+    pub tail: Option<Rect>,
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
 }
@@ -267,8 +274,9 @@ impl Out {
         self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
         self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
         self.wave.iter_mut().for_each(|w| flip(&mut w.0));
-        self.spark.iter_mut().for_each(flip);
-        self.marquee.iter_mut().chain(&mut self.verse).chain(&mut self.shimmer).for_each(|t| flip(&mut t.0));
+        self.cells.iter_mut().for_each(|c| flip(&mut c.0));
+        self.spark.iter_mut().for_each(|s| flip(&mut s.0));
+        self.marquee.iter_mut().chain(&mut self.verse).for_each(|t| flip(&mut t.0));
     }
 }
 
@@ -278,6 +286,8 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    /// How much of the conversation was there when it was painted last.
+    pub seen: Option<crate::views::chat::Seen>,
 }
 
 /// What depends on the screen the view is on.
@@ -300,7 +310,7 @@ pub enum Kind {
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
         p.mirror(st.rtl);
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, seen: None }
     }
     /// What the view declared, where it really is on the page. Until then all places count from the side where one begins to
     /// read; whoever paints afterwards means the real ones too.
@@ -325,13 +335,6 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     pub fn text(&self, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
         self.p.text(s, r, Self::style(size, weight, color, Align::Left));
-    }
-    /// What Claude does, in a light of its own, or that it `waits`.
-    pub fn doing(&mut self, s: &str, r: Rect, size: f32, waits: bool) {
-        if waits || self.st.saving() || !self.st.moves() {
-            return self.text(s, r, size, 400, if waits { self.c.warn } else { self.c.dim });
-        }
-        self.out.shimmer = Some((r, s.into(), Self::style(size, 400, self.c.dim, Align::Left)));
     }
     pub fn center(&self, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
         self.p.text(s, r, Self::style(size, weight, color, Align::Center));

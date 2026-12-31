@@ -3,8 +3,9 @@
 use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
+use crate::views::spark::{self, Mood};
 use smooth_compose::glass::{fade, fade_late, go, go_at, scale, zoom};
-use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Shimmer, Spark, Verse, Wave};
+use smooth_compose::parts::{glide, push, soft_edges, Caret, Film, Frame, Lens, Marquee, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
@@ -112,6 +113,13 @@ struct Body {
     pushed: Option<(Instant, f32, f32, Spring)>,
     /// Whose list it is, if it is the list of a day.
     day: Option<Date>,
+    /// How much of a conversation is in it.
+    seen: Option<views::chat::Seen>,
+    /// What has only just been said fades in, each piece on a layer of its own: where it begins, and until when. The strips leave that place empty,
+    /// and take it over when they are painted next.
+    fresh: Vec<(Layer, Rect, Instant)>,
+    /// How it moves when it follows what is written. Of no use once somebody has scrolled it somewhere else.
+    flow: Animated,
     /// Read from right to left, so its mark is on the left.
     rtl: bool,
     out: Out,
@@ -161,6 +169,9 @@ impl Body {
             centre: None,
             pushed: None,
             day,
+            seen: None,
+            fresh: vec![],
+            flow: Animated::new(0.0),
             rtl: cx.st.rtl,
             out: Out::default(),
         })
@@ -192,6 +203,7 @@ impl Body {
             }
             let l = &self.strips[&i];
             let out = &mut self.out;
+            let (total, veil) = (self.total, self.fresh.first().map(|f| f.1));
             l.paint(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::new(p, cx.st, cx.ctx);
@@ -201,6 +213,10 @@ impl Body {
                         views::body(&mut ui, w);
                     }
                     *out = ui.done();
+                    if let Some(v) = veil {
+                        p.wipe(v);
+                        p.wipe(rect(0.0, v.bottom(), v.right(), total - v.bottom()));
+                    }
                 })
             })?;
             if fresh {
@@ -246,6 +262,65 @@ impl Body {
         }
         Ok(())
     }
+    /// It has become longer or shorter, and stays where it is and as fast as it moves.
+    fn resize(&mut self, cx: &Cx, total: f32) -> Result<()> {
+        let k = cx.scale;
+        self.total = total;
+        for f in [Some(&self.hover), self.ring.as_ref()].into_iter().flatten() {
+            f.visual.SetSize(Vector2 { X: self.area.w * k, Y: total * k })?;
+        }
+        for (i, l) in &self.strips {
+            if self.limit() > 0.0 {
+                let top = (strip(*i, total, k).0 * k).round();
+                soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, total * k, 26.0 * k)?;
+            } else {
+                l.visual.SetBrush(l.brush())?;
+            }
+        }
+        if self.scroll > self.limit() {
+            self.scroll = self.limit();
+            glide(&self.scroller, 0.0, -(self.scroll * k).round(), cx.motion.follow().map(|s| Spring::new(s.omega, 1.0)))?;
+        }
+        self.mark(k, None)
+    }
+    /// Something was said since it was painted last. `tail`: where that begins.
+    fn news(&mut self, cx: &Cx, w: &What, tail: Option<Rect>) -> Result<()> {
+        let now = views::chat::seen(cx.st);
+        let was = self.seen.replace(now);
+        let (kids, k, time) = (self.scroller.Children()?, cx.scale, cx.motion.content_in() * 2);
+        // What moves or goes away does so at once.
+        let gone = was.is_some_and(|s| s.asks > now.asks || s.turns > now.turns || s.ticks != now.ticks || s != now && tail.is_none());
+        let mut spare = None;
+        for f in std::mem::take(&mut self.fresh) {
+            if gone || f.2 <= Instant::now() || f.0.stale() {
+                kids.Remove(&f.0.visual)?;
+                spare = Some(f.0);
+            } else {
+                self.fresh.push(f);
+            }
+        }
+        let Some(tail) = tail.filter(|_| was.is_some() && !time.is_zero() && !cx.st.rtl && !cx.st.saving()) else { return Ok(()) };
+        let r = px(tail, k);
+        let at = rect(r.x / k, r.y / k, r.w / k, r.h / k);
+        let (wide, total, high) = (self.area.w, self.total, self.total - at.y);
+        // Nobody can follow that much at once.
+        if high <= 0.0 || high > self.area.h {
+            return Ok(());
+        }
+        let l = spare.map_or_else(|| cx.gfx.layer(), Ok)?;
+        l.paint(wide, high, k, |p| {
+            p.inner(rect(0.0, -at.y, wide, total), |p| {
+                views::body(&mut Ui::new(p, cx.st, cx.ctx), w);
+                p.wipe(rect(0.0, at.y, at.x, at.h));
+                p.wipe(rect(at.right(), at.y, wide - at.right(), high));
+            })
+        })?;
+        l.visual.SetOffset(Vector3 { X: 0.0, Y: r.y, Z: 0.0 })?;
+        kids.InsertAtBottom(&l.visual)?;
+        fade(&l.visual, Some(0.0), 1.0, time, Duration::ZERO)?;
+        self.fresh.push((l, at, Instant::now() + time));
+        Ok(())
+    }
     /// Keep in the middle what belongs there. A list that has only just come begins with it.
     fn middle(&mut self, cx: &Cx, w: &What) -> Result<()> {
         let before = std::mem::replace(&mut self.centre, self.out.centre);
@@ -259,10 +334,17 @@ impl Body {
         if to == self.scroll {
             return Ok(());
         }
+        let from = -(self.scroll * cx.scale).round();
         self.scroll = to;
         self.paint(cx, w, false)?;
-        let spring = cx.motion.follow().filter(|_| before.is_some()).map(|s| Spring::new(s.omega * 0.6, 1.0));
-        glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
+        let spring = cx.motion.follow().filter(|_| before.is_some()).map(|s| Spring::new(s.omega * 0.45, 1.0));
+        // Line follows upon line, so it goes on as fast as it is, and never starts anew.
+        let to = -(to * cx.scale).round();
+        if self.flow.target() != from {
+            self.flow.set(from);
+        }
+        let speed = self.flow.go(Instant::now(), to, spring);
+        go_at(&self.scroller, h!("Offset.Y"), None, to, spring, Duration::ZERO, Some(speed))?;
         self.mark(cx.scale, spring)
     }
     fn moving_pins(&mut self, cx: &Cx, w: &What) -> Result<()> {
@@ -474,8 +556,8 @@ pub struct Page {
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
     marquee: Option<(Rect, String, Marquee)>,
-    spark: Option<(Rect, bool, Spark)>,
-    shimmer: Option<(Rect, String, Shimmer)>,
+    /// The mark of Claude: where, in which mood, whether it moves, and in which colour.
+    spark: Option<((Rect, Mood, bool, Color), Film)>,
     verse: Option<(Rect, String, Verse)>,
     sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
@@ -525,7 +607,6 @@ impl Page {
             wave: None,
             marquee: None,
             spark: None,
-            shimmer: None,
             verse: None,
             sprites: HashMap::new(),
             gone: vec![],
@@ -563,6 +644,11 @@ impl Page {
         };
         let mut b = match was {
             Some(b) if !swap && b.area == area && b.total == total && b.day == day => b,
+            // Somebody is reading while it is being written.
+            Some(mut b) if !swap && b.area == area && *w == What::Chat => {
+                b.resize(cx, total)?;
+                b
+            }
             was => {
                 let mut b = Body::new(cx, &self.root, area, total, day)?;
                 if swap {
@@ -591,6 +677,9 @@ impl Page {
                 b
             }
         };
+        if *w == What::Chat {
+            b.news(cx, w, self.out.tail)?;
+        }
         b.paint(cx, w, true)?;
         b.middle(cx, w)?;
         Ok(Some(b))
@@ -631,8 +720,10 @@ impl Page {
             self.part_out(cx, old.visual.cast()?, true)?;
         }
         let mut out = Out::default();
+        let seen = self.body.as_ref().and_then(|b| b.seen);
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
+            ui.seen = seen;
             views::draw(&mut ui, w);
             out = ui.done();
         })?;
@@ -731,39 +822,35 @@ impl Page {
                 }
             }
         }
-        // The compositor moves these by itself, and only while they are there.
+        // The compositor shows the pictures by itself, and only while the mark is there.
         let moves = !cx.motion.reduced && !cx.st.saving();
-        let spark = self.out.spark.map(|r| (px(r, k), moves));
-        if self.spark.as_ref().map(|s| (s.0, s.1)) != spark {
+        let now = self.out.spark.map(|(r, mood)| (px(r, k), mood, moves, spark::colour(pal)));
+        let was = self.spark.as_ref().map(|s| s.0);
+        if now != was {
+            // In the same place a mood takes over from the one before like the next picture of a film.
+            let stays = was.zip(now).is_some_and(|(a, b)| a.0 == b.0);
             if let Some(s) = self.spark.take() {
-                self.part_out(cx, s.2.visual.cast()?, soft)?;
+                self.part_out(cx, s.1.visual.cast()?, soft && !stays)?;
             }
-            if let Some((r, moves)) = spark {
-                let s = Spark::new(cx.gfx, r, k, views::marks::CLAUDE, moves, |p| views::marks::draw(p, "claude", p.area(), views::marks::CLAUDE))?;
-                fade(&s.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                kids.InsertAtTop(&s.visual)?;
-                self.spark = Some((r, moves, s));
-            }
-        }
-        let shimmer = self.out.shimmer.clone().filter(|_| moves);
-        if self.shimmer.as_ref().map(|s| s.0) != shimmer.as_ref().map(|s| px(s.0, k)) {
-            if let Some(s) = self.shimmer.take() {
-                self.part_out(cx, s.2.visual.cast()?, soft)?;
-            }
-        }
-        if let Some((r, t, s)) = shimmer {
-            let r = px(r, k);
-            if self.shimmer.is_none() {
-                let new = Shimmer::new(cx.gfx, r, k, (s.color, views::marks::CLAUDE))?;
-                fade(&new.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                kids.InsertAtTop(&new.visual)?;
-                self.shimmer = Some((r, String::new(), new));
-            }
-            if let Some(old) = self.shimmer.as_mut().filter(|o| o.1 != t) {
-                old.2.show(k, &t, s, cx.st.rtl)?;
-                old.1 = t;
+            if let Some(new @ (r, mood, _, col)) = now {
+                let mood = match mood {
+                    _ if !moves => Mood::Rest,
+                    // What went on here until now is seen to end.
+                    Mood::Rest if stays && was.is_some_and(|w| w.1.busy()) => Mood::Done,
+                    m => m,
+                };
+                let (poses, times, once) = spark::pictures(mood);
+                let edge = (r.h * spark::REACH).ceil();
+                let film = Film::new(cx.gfx, r.inset(-edge, -edge), k, &times, once, |p, n| spark::paint(p, p.area().inset(edge / k, edge / k), &poses[n], col))?;
+                if !stays {
+                    fade(&film.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                }
+                kids.InsertAtTop(&film.visual)?;
+                self.spark = Some((new, film));
             }
         }
+        // The words beside the mark come and go gently, also where nothing takes their place.
+        let soft = soft || self.spark.is_some();
         match self.out.verse.clone() {
             Some((r, t, s)) => {
                 let r = px(r, k);
@@ -779,10 +866,14 @@ impl Page {
                     self.verse = Some((r, String::new(), v));
                 }
                 // Another theme writes the same words anew.
-                let now = format!("{t}\n{:?}", s.color);
+                let now = format!("{t}\n{:?}{}", s.color, moves && self.out.shine.is_some());
                 if let Some(v) = self.verse.as_mut().filter(|v| v.1 != now) {
-                    let (on, time) = cx.motion.verse();
+                    // Beside the mark they change where they are; only the lines of a song move on.
+                    let (on, time) = if self.spark.is_some() { (None, cx.motion.content_in()) } else { cx.motion.verse() };
                     v.2.show(cx.gfx, k, &t, s, cx.st.rtl, on, time)?;
+                    if let Some(light) = self.out.shine.filter(|_| moves) {
+                        v.2.shine(cx.gfx, k, s.size, (s.color, light))?;
+                    }
                     v.1 = now;
                 }
             }

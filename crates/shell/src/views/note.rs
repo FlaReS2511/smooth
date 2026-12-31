@@ -48,7 +48,8 @@ pub fn face(ui: &mut Ui, t: &Toast, r: Rect) {
         return ui.picture(&IconRef::File(p.clone()), r.center(32.0, 32.0));
     }
     if t.to == To::Chat {
-        return super::marks::draw(ui.p, "claude", r.center(26.0, 26.0), super::marks::CLAUDE);
+        ui.out.spark = Some((r.center(26.0, 26.0), super::spark::news(&ui.st.chat)));
+        return;
     }
     match Color::parse(&n.body) {
         _ if !n.aumid.is_empty() || n.face.is_some() => ui.sender(n, r.center(34.0, 34.0)),

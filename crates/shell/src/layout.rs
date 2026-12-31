@@ -21,6 +21,25 @@ pub fn more_apps(st: &State, sh: &Shared, mut ctx: Ctx) -> bool {
     islands(st, sh, &mut ctx, None);
     st.tasks_on(ctx.monitor).len() > ctx.apps
 }
+/// Where along the bar an island belongs. While Claude works behind a closed panel the pill makes way, as far as it can.
+fn zone(st: &State, i: Island) -> Option<Zone> {
+    let own = st.cfg.bar.zone(i);
+    if st.corner && i == Island::Pill && own.is_some() {
+        Some(Zone::Right)
+    } else {
+        own
+    }
+}
+/// Where the terminal is: in the corner the pill waits in, with room for work.
+pub fn desk(st: &State, ctx: Ctx) -> Rect {
+    let c = match (st.edge_on(ctx.monitor) == Edge::Top, mirrored(st)) {
+        (true, false) => Corner::TopRight,
+        (true, true) => Corner::TopLeft,
+        (false, false) => Corner::BottomRight,
+        (false, true) => Corner::BottomLeft,
+    };
+    corner(st, ctx, c, ((ctx.w * 0.62).min(1000.0).round(), (ctx.h * 0.72).min(660.0).round()))
+}
 /// How far the islands move towards the edge to lie in the middle of the strip, when that is one piece of glass.
 pub fn sink(st: &State) -> f32 {
     ((st.cfg.bar.distance - 4.0) / 2.0).round()
@@ -53,6 +72,10 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     if (st.pill_away(ctx.monitor) && grown.is_none_or(|g| g.0 != Island::Pill)) || tells_beside(st, ctx.monitor) {
         items.retain(|i| i.kind != Island::Pill);
     }
+    // In the corner nothing is beyond the pill.
+    if st.corner {
+        items.sort_by_key(|i| i.kind == Island::Pill);
+    }
     // The apps take what the others leave.
     let always = if bar.recycle_bin { 2.0 } else { 1.0 } * bar::SLOT;
     let owner = grown.map(|(i, _)| i);
@@ -74,14 +97,14 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = long(*ctx, Island::Apps);
     }
-    let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| bar.zone(i.kind) == Some(z)).copied().collect::<Vec<_>>());
+    let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| zone(st, i.kind) == Some(z)).copied().collect::<Vec<_>>());
     let mut placed = rows([&left, &middle, &right], width, GAP, margin);
     if let Some((i, s)) = grown {
         // A panel stays over its island. At an end of the bar it opens towards the middle, and next to the pill away from that.
-        let hold = match bar.zone(i) {
+        let hold = match zone(st, i) {
             Some(Zone::Left) => 0.0,
             Some(Zone::Right) => 1.0,
-            _ if bar.zone(Island::Pill) != Some(Zone::Middle) => 0.5,
+            _ if zone(st, Island::Pill) != Some(Zone::Middle) => 0.5,
             _ => match at(i).cmp(&at(Island::Pill)) {
                 Ordering::Less => 1.0,
                 Ordering::Equal => 0.5,
@@ -166,7 +189,7 @@ pub fn no_room(st: &State, sh: &Shared, mut ctx: Ctx) -> Vec<Island> {
 pub fn alone(st: &State, ctx: Ctx, len: f32) -> f32 {
     let whole = st.cfg.bar.edge.turn((ctx.w, ctx.h)).0;
     let far = (whole - st.cfg.bar.distance - len).floor();
-    match st.cfg.bar.zone(Island::Pill) {
+    match zone(st, Island::Pill) {
         Some(Zone::Left) => {
             if mirrored(st) {
                 far
@@ -186,7 +209,7 @@ pub fn alone(st: &State, ctx: Ctx, len: f32) -> f32 {
 }
 /// Keep an open panel where it is although its row has become wider or narrower.
 pub fn hold(st: &State, ctx: Ctx, places: &mut Vec<(Island, Rect)>, i: Island, x: f32) {
-    let zone = |k: Island| st.cfg.bar.zone(k);
+    let zone = |k: Island| zone(st, k);
     // From where the row begins, and back again.
     let from = |x: f32, w: f32| if mirrored(st) { ctx.w - x - w } else { x };
     let Some(dx) = places.iter().find(|p| p.0 == i).map(|p| from(x, p.1.w) - from(p.1.x, p.1.w)).filter(|dx| *dx != 0.0) else { return };
@@ -270,6 +293,23 @@ mod tests {
     }
     fn apart(a: Rect, b: Rect) -> bool {
         a.x >= b.right() || b.x >= a.right() || a.y >= b.bottom() || b.y >= a.bottom()
+    }
+    #[test]
+    fn the_pill_waits_in_the_corner() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        let at = |v: &[(Island, Rect)], i| v.iter().find(|p| p.0 == i).unwrap().1;
+        let before = islands(&st, &sh, &mut ctx, None);
+        assert!((at(&before, Island::Pill).cx() - 960.0).abs() < 400.0);
+        st.corner = true;
+        let now = islands(&st, &sh, &mut ctx, None);
+        let pill = at(&now, Island::Pill);
+        assert_eq!(pill.right(), 1920.0 - st.cfg.bar.distance);
+        assert!(now.len() == before.len() && now.iter().all(|p| p.0 == Island::Pill || apart(p.1, pill)));
+        // The panel opens right there, and the terminal is on the screen.
+        let open = at(&islands(&st, &sh, &mut ctx, Some((Island::Pill, (460.0, 580.0)))), Island::Pill);
+        assert_eq!((open.right(), open.w), (pill.right(), 460.0));
+        assert!(on_screen(ctx, desk(&st, ctx)));
     }
     #[test]
     fn the_pill_can_rest_in_other_ways() {

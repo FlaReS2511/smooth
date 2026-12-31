@@ -606,6 +606,25 @@ impl App {
                 self.set_field(Some(Field::Chat));
                 self.chat_changed();
             }
+            Act::TermEnd => {
+                self.st.term = None;
+                self.st.dock = false;
+                if self.panel() == Some(&What::Terminal) {
+                    self.close(true);
+                } else {
+                    self.set_field(Some(Field::Chat));
+                }
+                self.dirty |= topic::VIEW | topic::PILL;
+            }
+            Act::Run(line) => {
+                self.st.dock = true;
+                self.shell_fits();
+                // Two at a time would be typed into each other.
+                if let Some(t) = self.st.term.as_mut().filter(|t| !t.running()) {
+                    t.run(&line);
+                }
+                self.dirty |= topic::VIEW | topic::PILL;
+            }
             Act::ChatFolder(None) => {
                 let link = self.link.clone();
                 util::thread("pick", move || {

@@ -246,95 +246,45 @@ impl Marquee {
     }
 }
 
-/// A mark that turns in calm steps and breathes, with light around it: somebody is thinking.
-pub struct Spark {
-    pub visual: ContainerVisual,
-    _mark: Layer,
-    _light: Layer,
-}
-impl Spark {
-    /// `draw` paints the mark into its area. Not `moves`: it only stands there.
-    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, col: Color, moves: bool, draw: impl FnOnce(&mut Painter)) -> Result<Spark> {
-        let c = &gfx.compositor;
-        let visual = c.CreateContainerVisual()?;
-        visual.SetSize(v2(r.w, r.h))?;
-        visual.SetOffset(v3(r.x, r.y))?;
-        let (w, h) = (r.w / scale, r.h / scale);
-        let light = gfx.layer()?;
-        light.paint(w * 2.0, h * 2.0, scale, |p| {
-            // Many faint discs on top of each other are one soft light.
-            (1..=14).for_each(|i| p.circle(w, h, w * i as f32 / 14.0, col.alpha(0.035)));
-        })?;
-        light.visual.SetOffset(v3(-r.w / 2.0, -r.h / 2.0))?;
-        light.visual.SetCenterPoint(v3(r.w, r.h))?;
-        let mark = gfx.layer()?;
-        mark.paint(w, h, scale, draw)?;
-        mark.visual.SetCenterPoint(v3(r.w / 2.0, r.h / 2.0))?;
-        visual.Children()?.InsertAtTop(&light.visual)?;
-        visual.Children()?.InsertAtTop(&mark.visual)?;
-        if moves {
-            let soft = c.CreateCubicBezierEasingFunction(v2(0.6, 0.0), v2(0.25, 1.0))?;
-            const STEPS: u8 = 3;
-            let run = |keys: &[(f32, f32)], time: f32| -> Result<ScalarKeyFrameAnimation> {
-                let a = c.CreateScalarKeyFrameAnimation()?;
-                keys.iter().try_for_each(|(at, v)| a.InsertKeyFrameWithEasingFunction(*at, *v, &soft))?;
-                a.SetDuration(span(Duration::from_secs_f32(time)))?;
-                a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-                Ok(a)
-            };
-            const BREATH: f32 = 1.5;
-            let turn: Vec<_> = (0..=STEPS).map(|i| (i as f32 / STEPS as f32, i as f32 * 360.0 / STEPS as f32)).collect();
-            mark.visual.StartAnimation(h!("RotationAngleInDegrees"), &run(&turn, BREATH * STEPS as f32)?)?;
-            let breath = run(&[(0.0, 1.0), (0.45, 0.8), (1.0, 1.0)], BREATH)?;
-            mark.visual.StartAnimation(h!("Scale.X"), &breath)?;
-            mark.visual.StartAnimation(h!("Scale.Y"), &breath)?;
-            light.visual.StartAnimation(h!("Opacity"), &run(&[(0.0, 1.0), (0.45, 0.25), (1.0, 1.0)], BREATH)?)?;
-        }
-        Ok(Spark { visual, _mark: mark, _light: light })
-    }
-}
-
-/// A line of text with light passing over it, again and again.
-pub struct Shimmer {
+/// Pictures shown one after the other with nothing in between, as in a cartoon drawn by hand.
+pub struct Film {
     pub visual: SpriteVisual,
-    text: Layer,
+    _strip: Layer,
 }
-impl Shimmer {
-    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, (base, light): (Color, Color)) -> Result<Shimmer> {
+impl Film {
+    /// `times`: how many milliseconds each picture is shown. After the last one it begins again, or stays there if it is shown only `once`.
+    /// `draw` paints the picture with that number into its area.
+    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, times: &[u16], once: bool, mut draw: impl FnMut(&mut Painter, usize)) -> Result<Film> {
         let c = &gfx.compositor;
-        let g = c.CreateLinearGradientBrush()?;
-        g.SetMappingMode(CompositionMappingMode::Absolute)?;
-        let band = (r.w * 0.6).max(60.0 * scale);
-        g.SetStartPoint(v2(0.0, 0.0))?;
-        g.SetEndPoint(v2(band, band * 0.15))?;
-        for (at, col) in [(0.0, base), (0.4, light), (0.55, Color::WHITE), (0.7, light), (1.0, base)] {
-            g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col))?)?;
+        let (w, h) = (r.w / scale, r.h / scale);
+        // They lie side by side, and the visual is a window as wide as one of them.
+        let strip = gfx.layer()?;
+        strip.paint(w * times.len() as f32, h, scale, |p| {
+            for n in 0..times.len() {
+                p.inner(rect(w * n as f32, 0.0, w, h), |p| draw(p, n));
+            }
+        })?;
+        strip.visual.SetSize(v2(r.w, r.h))?;
+        strip.visual.SetOffset(v3(r.x, r.y))?;
+        if times.len() > 1 {
+            // Each stays until it is time for the next.
+            let hold = c.CreateStepEasingFunctionWithStepCount(1)?;
+            hold.SetIsFinalStepSingleFrame(true)?;
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            let whole: f32 = times.iter().map(|t| *t as f32).sum();
+            let mut at = 0.0;
+            for (n, time) in times.iter().enumerate() {
+                a.InsertKeyFrameWithEasingFunction(at / whole, -r.w * n as f32, &hold)?;
+                at += *time as f32;
+            }
+            a.InsertKeyFrameWithEasingFunction(1.0, -r.w * (times.len() - 1) as f32, &hold)?;
+            a.SetDuration(span(Duration::from_millis(whole as u64)))?;
+            if !once {
+                a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+            }
+            strip.brush().StartAnimation(h!("Offset.X"), &a)?;
         }
-        let a = c.CreateScalarKeyFrameAnimation()?;
-        let linear = c.CreateLinearEasingFunction()?;
-        a.InsertKeyFrame(0.0, -band * 1.2)?;
-        a.InsertKeyFrameWithEasingFunction(0.8, r.w * 1.1, &linear)?;
-        a.InsertKeyFrame(1.0, r.w * 1.1)?;
-        a.SetDuration(span(Duration::from_millis(2300)))?;
-        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-        g.StartAnimation(h!("Offset.X"), &a)?;
-        let text = gfx.layer()?;
-        let b = c.CreateMaskBrush()?;
-        b.SetSource(&g)?;
-        b.SetMask(text.brush())?;
-        let visual = c.CreateSpriteVisual()?;
-        visual.SetSize(v2(r.w, r.h))?;
-        visual.SetOffset(v3(r.x, r.y))?;
-        visual.SetBrush(&b)?;
-        Ok(Shimmer { visual, text })
-    }
-    /// Other words in the same light, which goes on its way.
-    pub fn show(&self, scale: f32, text: &str, style: TextStyle, rtl: bool) -> Result<()> {
-        let size = self.visual.Size()?;
-        self.text.paint(size.X / scale, size.Y / scale, scale, |p| {
-            p.mirror(rtl);
-            p.text(text, p.area(), TextStyle { color: Color::WHITE, ..style })
-        })
+        Ok(Film { visual: strip.visual.clone(), _strip: strip })
     }
 }
 
@@ -342,8 +292,8 @@ impl Shimmer {
 pub struct Verse {
     pub visual: ContainerVisual,
     line: Option<Layer>,
-    /// The one on its way out, kept until the next takes its turn.
-    gone: Option<Layer>,
+    /// The ones on their way out, with the time they are out of sight.
+    gone: Vec<(Layer, Instant)>,
 }
 impl Verse {
     pub fn new(gfx: &Gfx, r: Rect) -> Result<Verse> {
@@ -352,9 +302,10 @@ impl Verse {
         visual.SetSize(v2(r.w, r.h))?;
         visual.SetOffset(v3(r.x, r.y))?;
         visual.SetClip(&c.CreateInsetClip()?)?;
-        Ok(Verse { visual, line: None, gone: None })
+        Ok(Verse { visual, line: None, gone: vec![] })
     }
-    /// `on` and `time` are the way it moves and fades; without a spring the text is simply replaced. `rtl`: as `Painter::mirror`.
+    /// `on` and `time` are the way it moves and fades. Without a spring the old text fades where it is before the new one comes,
+    /// and without any time it is simply replaced. `rtl`: as `Painter::mirror`.
     #[allow(clippy::too_many_arguments)]
     pub fn show(&mut self, gfx: &Rc<Gfx>, scale: f32, text: &str, style: TextStyle, rtl: bool, on: Option<Spring>, time: Duration) -> Result<()> {
         let size = self.visual.Size()?;
@@ -364,16 +315,25 @@ impl Verse {
             p.mirror(rtl);
             p.text(text, p.area(), style)
         })?;
-        if let Some(old) = self.gone.take() {
+        // One that is still to be seen is not cut off when the text changes again.
+        let now = Instant::now();
+        let (stay, over) = std::mem::take(&mut self.gone).into_iter().partition(|g| g.1 > now);
+        self.gone = stay;
+        for (old, _) in over {
             kids.Remove(&old.visual)?;
         }
         let far = (size.Y * 0.7).round();
-        let moves = on.filter(|_| self.line.is_some());
+        let fades = !time.is_zero() && self.line.is_some();
+        let moves = on.filter(|_| fades);
+        let wait = if moves.is_some() { Duration::ZERO } else { time / 2 };
         if let Some(old) = self.line.take() {
-            if moves.is_some() {
-                go(&old.visual, h!("Offset.Y"), None, -far, moves, Duration::ZERO)?;
+            if fades {
+                if moves.is_some() {
+                    go(&old.visual, h!("Offset.Y"), None, -far, moves, Duration::ZERO)?;
+                }
+                let time = time - wait;
                 fade(&old.visual, None, 0.0, time, Duration::ZERO)?;
-                self.gone = Some(old);
+                self.gone.push((old, now + time));
             } else {
                 kids.Remove(&old.visual)?;
             }
@@ -381,10 +341,40 @@ impl Verse {
         kids.InsertAtTop(&new.visual)?;
         if moves.is_some() {
             go(&new.visual, h!("Offset.Y"), Some(far), 0.0, moves, Duration::ZERO)?;
-            fade(&new.visual, Some(0.0), 1.0, time, Duration::ZERO)?;
+        }
+        if fades {
+            fade(&new.visual, Some(0.0), 1.0, time, wait)?;
         }
         self.line = Some(new);
         Ok(())
+    }
+}
+
+impl Verse {
+    /// A light passes over the line that is shown now, again and again.
+    pub fn shine(&self, gfx: &Gfx, scale: f32, letters: f32, (calm, light): (Color, Color)) -> Result<()> {
+        let Some(line) = &self.line else { return Ok(()) };
+        let (c, size) = (&gfx.compositor, self.visual.Size()?);
+        let band = letters * scale * 6.0;
+        let g = c.CreateLinearGradientBrush()?;
+        g.SetMappingMode(CompositionMappingMode::Absolute)?;
+        g.SetStartPoint(v2(0.0, 0.0))?;
+        g.SetEndPoint(v2(band, 0.0))?;
+        for (at, col) in [(0.0, calm), (0.5, light), (1.0, calm)] {
+            g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col))?)?;
+        }
+        // The same speed for all words. Where they end there is a short rest.
+        let way = size.X.min(170.0 * scale) + band;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(0.0, -band)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, way - band, &c.CreateLinearEasingFunction()?)?;
+        a.SetDuration(span(Duration::from_secs_f32(way / scale / 140.0)))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        g.StartAnimation(h!("Offset.X"), &a)?;
+        let b = c.CreateMaskBrush()?;
+        b.SetSource(&g)?;
+        b.SetMask(line.brush())?;
+        line.visual.SetBrush(&b)
     }
 }
 

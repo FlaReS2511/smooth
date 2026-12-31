@@ -5,7 +5,7 @@ use smooth_core::usage::{self, Plan, Report};
 use smooth_platform::ask::{converse, talk, Next};
 use smooth_platform::util;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -153,9 +153,11 @@ fn codex(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
 
 /// Even the longest work has an end, and somebody may take hours to say yes.
 const CHAT: Duration = Duration::from_secs(24 * 3600);
-/// Pieces of the answer that come faster than this are shown together.
-const PIECES: Duration = Duration::from_millis(60);
-const HOW: &str = "The user talks to you through a small chat panel on the desktop. It shows plain text only, so write without Markdown, and keep answers short unless asked for more.";
+/// The words of an answer come in lumps. They are shown a few at a time, this far apart.
+const BEAT: Duration = Duration::from_millis(33);
+const HOW: &str = "The user talks to you through a small chat panel on the desktop. It shows plain text, so write without Markdown, and keep answers short unless asked for more. \
+    The one exception is code: put it in a fenced block with its language. When there is a command for the user to run, give each one a fenced block of its own tagged powershell, \
+    on a single line and complete, without a prompt sign: the panel shows a button there that runs it in Windows PowerShell 5.1, in the folder you work in.";
 
 /// What to ask, and how.
 pub struct Job {
@@ -169,9 +171,16 @@ pub struct Job {
 impl Job {
     /// The settings of the user are left out, as they may lead to another server, and so are those of a project if its folder is that of the user:
     /// they are in the same file.
-    fn args(&self, home: &str) -> Vec<&str> {
+    fn sources(&self, home: &str) -> &'static str {
         let same = |a: &str, b: &str| a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'));
-        let sources = if self.folder.is_empty() || same(&self.folder, home) { "" } else { "project,local" };
+        if self.folder.is_empty() || same(&self.folder, home) {
+            ""
+        } else {
+            "project,local"
+        }
+    }
+    fn args(&self, home: &str) -> Vec<&str> {
+        let sources = self.sources(home);
         let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
         args.extend(["--permission-prompt-tool", "stdio", "--setting-sources", sources, "--append-system-prompt", HOW]);
         args.extend(["--permission-mode", if self.mode.is_empty() { "default" } else { &self.mode }]);
@@ -206,6 +215,61 @@ fn now_text(t: i64) -> String {
     let m = t.rem_euclid(86_400) / 60;
     format!("{:02}:{:02} on {}-{:02}-{:02}", m / 60, m % 60, d.y, d.m, d.d)
 }
+/// How much of the waiting text comes next: whole words, and more of them the more there are. Nothing while the only word may go on.
+fn next_words(text: &str, last: bool) -> usize {
+    // So little at a time that nothing flashes, and all that waits in about a second. Only a very long wait makes it hurry.
+    let most = if text.len() > 4000 { 64 } else { 16 };
+    let goal = (text.len() / if last { 18 } else { 36 }).min(most);
+    let mut end = 0;
+    let mut all = text.char_indices().peekable();
+    while let Some((i, c)) = all.next() {
+        if c.is_whitespace() && all.peek().is_none_or(|n| !n.1.is_whitespace()) {
+            end = i + c.len_utf8();
+            if end > goal {
+                return end;
+            }
+        }
+    }
+    match end {
+        _ if last => text.len(),
+        // Not every language has spaces.
+        0 if text.len() > 90 => text.char_indices().map(|c| c.0).find(|i| *i > goal).unwrap_or(0),
+        end => end,
+    }
+}
+/// Pass on what is said, with the words in an even flow. Everything keeps its order, and without words it waits for nothing.
+pub fn pace(said: Receiver<Said>, mut show: impl FnMut(Said)) {
+    let (mut text, mut next, mut open, mut due) = (String::new(), None, true, Instant::now());
+    loop {
+        let left = due.saturating_duration_since(Instant::now());
+        if open && next.is_none() {
+            let got = if next_words(&text, false) == 0 { said.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { said.recv_timeout(left) };
+            match got {
+                Ok(Said::Text(t)) => {
+                    text += &t;
+                    continue;
+                }
+                Ok(s) => next = Some(s),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => open = false,
+            }
+        } else {
+            std::thread::sleep(left);
+        }
+        let last = next.is_some() || !open;
+        let n = next_words(&text, last);
+        if n > 0 {
+            show(Said::Text(text.drain(..n).collect()));
+            due = Instant::now() + BEAT;
+        }
+        if last && text.is_empty() {
+            match next.take() {
+                Some(s) => show(s),
+                None => return,
+            }
+        }
+    }
+}
 /// One question and its answer, with everything Claude Code does for it. What the user says in between comes through `more`; without anybody there
 /// it is stopped. The last thing said is always an end.
 pub fn chat(job: &Job, more: &Receiver<String>, mut hear: impl FnMut(Said)) {
@@ -220,20 +284,9 @@ pub fn chat(job: &Job, more: &Receiver<String>, mut hear: impl FnMut(Said)) {
         return hear(Said::End(Some("This folder is not there any more. Choose another one.".into())));
     }
     let home = home.to_string_lossy();
-    let (mut piece, mut at, mut end) = (String::new(), Instant::now(), None);
+    let mut end = None;
     let done = converse(&exe, &job.args(&home), &dir, CHAT, &format!("{}\n{}", chat::HELLO, chat::question(&job.text, &now_text(util::local_now()))), more, |line| {
         for said in chat::hear(line) {
-            if let Said::Text(t) = said {
-                piece += &t;
-                if at.elapsed() >= PIECES {
-                    hear(Said::Text(std::mem::take(&mut piece)));
-                    at = Instant::now();
-                }
-                continue;
-            }
-            if !piece.is_empty() {
-                hear(Said::Text(std::mem::take(&mut piece)));
-            }
             match said {
                 Said::End(e) => {
                     end = Some(e);
@@ -244,9 +297,6 @@ pub fn chat(job: &Job, more: &Receiver<String>, mut hear: impl FnMut(Said)) {
         }
         Next::Listen
     });
-    if !piece.is_empty() {
-        hear(Said::Text(piece));
-    }
     hear(Said::End(match (end, done) {
         (Some(e), _) => e,
         (None, Err(e)) => Some(format!("Claude Code did not start: {e}")),
@@ -341,6 +391,27 @@ mod tests {
     use super::*;
     /// PowerShell alone can take half a minute to start on a busy machine.
     const LONG: Duration = Duration::from_secs(180);
+
+    #[test]
+    fn words_come_evenly_whole_and_in_order() {
+        let (to, said) = std::sync::mpsc::channel();
+        let text = "Sông Hồng chảy qua Hà Nội, rồi ra biển.  ".repeat(12);
+        for s in [Said::Text(text.clone()), Said::Text("Hel".into()), Said::Text("lo".into()), Said::Step("Read".into()), Said::Text("字".repeat(200)), Said::End(None)] {
+            to.send(s).unwrap();
+        }
+        drop(to);
+        let mut got = vec![];
+        pace(said, |s| got.push(s));
+        let step = got.iter().position(|s| *s == Said::Step("Read".into())).unwrap();
+        let words = |all: &[Said]| all.iter().map(|s| if let Said::Text(t) = s { t.clone() } else { String::new() }).collect::<Vec<_>>();
+        let before = words(&got[..step]);
+        assert_eq!(before.concat(), text + "Hello");
+        assert!(before.len() > 8 && before[..before.len() - 1].iter().all(|t| t.ends_with(' ')), "{before:?}");
+        assert_eq!(words(&got[step..]).concat(), "字".repeat(200));
+        assert_eq!(got.last(), Some(&Said::End(None)));
+        // A word that may go on is not shown yet.
+        assert_eq!((next_words("Hel", false), next_words("Hel", true), next_words("", true)), (0, 3, 0));
+    }
 
     #[test]
     fn asks_only_when_it_is_worth_it() {

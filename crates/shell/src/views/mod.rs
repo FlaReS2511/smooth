@@ -8,8 +8,10 @@ pub mod menu;
 pub mod note;
 pub mod quick;
 pub mod settings;
+pub mod spark;
 pub mod start;
 pub mod switcher;
+pub mod terminal;
 pub mod update;
 pub mod welcome;
 pub mod widgets;
@@ -53,6 +55,8 @@ pub mod topic {
     pub const KEYBOARD: u32 = 1 << 28;
     /// Another second on the clock of the bar.
     pub const SECOND: u32 = 1 << 29;
+    /// What the shell shows.
+    pub const TERM: u32 = 1 << 31;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -68,6 +72,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Code => tr("Login code").into(),
         What::Clips => tr("Clipboard").into(),
         What::Chat => chat::TITLE.into(),
+        What::Terminal => terminal::TITLE.into(),
         What::Shot => tr("Screenshot").into(),
         What::Update => tr("New version").into(),
         What::Quick(_) => tr("Quick settings").into(),
@@ -115,7 +120,8 @@ pub fn topics(w: &What) -> u32 {
         What::Start | What::StartFolder(_) => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Calendar => AGENDA | CLOCK | EDIT | VIEW,
         What::Code => PILL | VIEW,
-        What::Chat => EDIT | VIEW,
+        What::Chat => EDIT | VIEW | TERM,
+        What::Terminal => TERM,
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Update => UPDATE | VIEW,
@@ -226,7 +232,8 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::StartFolder(_) => start::folder_size(st, ctx),
         What::Code => bar::CODE_SIZE,
         What::Clips => clips::size(ctx),
-        What::Chat => chat::size(ctx),
+        What::Chat => chat::size(st, ctx),
+        What::Terminal => terminal::size(st, ctx),
         What::Shot => clips::shot_size(st),
         What::Update => update::size(st, sh, ctx),
         What::Switcher => switcher::size(st, ctx),
@@ -274,6 +281,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Code => bar::code(ui),
         What::Clips => clips::draw(ui),
         What::Chat => chat::draw(ui),
+        What::Terminal => terminal::draw(ui),
         What::Shot => clips::shot(ui),
         What::Update => update::draw(ui),
         What::Switcher => switcher::draw(ui),
