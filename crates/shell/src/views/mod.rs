@@ -206,6 +206,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
         What::Settings(_) if settings::finding(st) => ("settings".into(), "find".into()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
         What::Tip(_) => ("tip".into(), String::new()),
+        What::Quick(Quick::Main) => ("quick".into(), st.mixer.to_string()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }
@@ -327,6 +328,9 @@ mod tests {
         st.start_folder = Some(1);
         assert_eq!(change(&start, &key(&st, &What::Start, 0)), Change::InPlace);
         assert_eq!(change(&key(&st, &What::Quick(Quick::Main), 0), &key(&st, &What::Quick(Quick::Wifi), 0)), Change::Page);
+        let tiles = key(&st, &What::Quick(Quick::Main), 0);
+        st.mixer = true;
+        assert_eq!(change(&tiles, &key(&st, &What::Quick(Quick::Main), 0)), Change::Content);
         let quick = |a, b| deeper(&What::Quick(a), &What::Quick(b));
         assert_eq!((quick(Quick::Main, Quick::Sound), quick(Quick::Sound, Quick::Main)), (Some(1.0), Some(-1.0)));
         assert_eq!((quick(Quick::Main, Quick::Main), quick(Quick::Wifi, Quick::Sound), deeper(&What::Home, &What::Quick(Quick::Main))), (None, None, None));

@@ -3,7 +3,7 @@
 use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, fade_late, go, scale, zoom};
+use smooth_compose::glass::{fade, fade_late, go, go_at, scale, zoom};
 use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
@@ -13,7 +13,7 @@ use smooth_core::config::Edge;
 use smooth_core::date::Date;
 use smooth_core::start::{Target, Tile, Zone};
 use smooth_core::{rect, Rect};
-use smooth_motion::{Motion, Spring};
+use smooth_motion::{Animated, Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -474,9 +474,21 @@ pub struct Page {
     /// On their way out: from where to take them, and when.
     gone: Vec<(ContainerVisual, Visual, Instant)>,
     turned: bool,
+    /// Where the list of the quick settings is on its way to its place.
+    drawer: Animated,
     /// Follows the pointer, so it is not told where to be.
     pub held: Option<String>,
     pub out: Out,
+}
+
+/// How far the mixer and the tiles move as they change places: down when the mixer comes from under the volume, and up again.
+fn drawer(cx: &Cx) -> f32 {
+    let far = (56.0 * cx.scale).round();
+    if cx.st.mixer {
+        far
+    } else {
+        -far
+    }
 }
 
 /// Live window pictures are drawn above our visuals, so a gliding ring would pass behind them.
@@ -509,6 +521,7 @@ impl Page {
             sprites: HashMap::new(),
             gone: vec![],
             turned: false,
+            drawer: Animated::new(0.0),
             held: None,
             out: Out::default(),
         })
@@ -533,7 +546,7 @@ impl Page {
     fn lay(&mut self, cx: &Cx, w: &What, was: Option<Body>, room: Option<(Rect, f32)>, day: Option<Date>, swap: bool) -> Result<Option<Body>> {
         let Some((area, total)) = room else {
             match was {
-                Some(b) if swap => self.retire(cx, b)?,
+                Some(b) if swap => self.retire(cx, w, b)?,
                 Some(b) => self.drop_part(&b.clip),
                 None => {}
             }
@@ -545,14 +558,24 @@ impl Page {
                 let mut b = Body::new(cx, &self.root, area, total, day)?;
                 if swap {
                     b.scroll = 0.0;
-                    fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                    let moves = matches!(w, What::Quick(_));
+                    fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), if moves { cx.motion.content_out() / 2 } else { Duration::ZERO })?;
+                    if moves {
+                        self.drawer = Animated::new(-drawer(cx));
+                        self.drawer.go(Instant::now(), 0.0, cx.motion.retreat());
+                    }
                     if let Some(old) = was {
-                        self.retire(cx, old)?;
+                        self.retire(cx, w, old)?;
                     }
                 } else if let Some(old) = was {
                     self.drop_part(&old.clip);
                     b.scroll = if old.day == day { old.scroll.clamp(0.0, b.limit()) } else { 0.0 };
                     glide(&b.scroller, 0.0, -(b.scroll * cx.scale).round(), None)?;
+                }
+                // Another program that plays makes the list another one while it is still on its way.
+                let (at, speed) = self.drawer.at(Instant::now());
+                if day.is_none() && at.abs() > 0.5 {
+                    go_at(&b.scroller, h!("Offset.Y"), Some(at), 0.0, cx.motion.retreat(), Duration::ZERO, Some(speed))?;
                 }
                 // It must be in its place before it is seen for the first time.
                 b.mark(cx.scale, None)?;
@@ -565,8 +588,11 @@ impl Page {
     }
 
     /// The list that was there fades out under the new one, then goes.
-    fn retire(&mut self, cx: &Cx, old: Body) -> Result<()> {
+    fn retire(&mut self, cx: &Cx, w: &What, old: Body) -> Result<()> {
         let out = cx.motion.content_out();
+        if matches!(w, What::Quick(_)) {
+            go(&old.scroller, h!("Offset.Y"), None, -(old.scroll * cx.scale).round() + drawer(cx), cx.motion.retreat(), Duration::ZERO)?;
+        }
         fade(&old.clip, None, 0.0, out, Duration::ZERO)?;
         self.gone.push((self.root.clone(), old.clip.cast()?, Instant::now() + out));
         Ok(())

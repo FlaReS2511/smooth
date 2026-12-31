@@ -508,15 +508,16 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let all = small_height(st);
     let mut area = a.cut_top(all.min((a.h - drives_height(st) - foot_height(st)).max(SMALL.1)));
     if st.mixer {
-        ui.text(label, area.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         area.cut_bottom(12.0);
-        ui.out.body = Some((area, session_height(st)));
+        ui.out.body = Some((area, 28.0 + session_height(st)));
     } else if area.h < all - 1.0 {
         // A low screen has no room for all of them at once.
         area.cut_bottom(8.0);
         ui.out.body = Some((area, all - 12.0));
-    } else {
-        small_tiles(ui, area);
+    } else if all > 0.0 {
+        // A list too, though there is nothing to scroll: it changes places with the mixer.
+        area.cut_bottom(12.0);
+        ui.out.body = Some((area, area.h));
     }
     for d in drives(st) {
         drive(ui, a.cut_top(46.0), d);
@@ -840,7 +841,11 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 choice(ui, a.cut_top(42.0).inset(0.0, 2.0), &p.name, p.active, Act::Plan(p.id));
             }
         }
-        Quick::Main if st.mixer => sessions(ui, a),
+        Quick::Main if st.mixer => {
+            // With the list and not above it: they come and go together, and nothing else on the panel changes.
+            ui.text(tr("Volume mixer"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+            sessions(ui, a)
+        }
         Quick::Main => small_tiles(ui, a),
     }
 }
@@ -978,7 +983,9 @@ mod tests {
         let mut st = state();
         st.cfg.quick.tiles = vec![Tile::Project];
         let ctx = screen(1080.0);
-        let out = Easel::new().draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let easel = Easel::new();
+        let (area, whole) = easel.draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main)).body.unwrap();
+        let out = easel.draw(&st, ctx, (area.w, whole), |ui| body(ui, Quick::Main));
         let spot = out.spots.iter().find(|s| s.label == tr("Project")).unwrap();
         assert!(matches!(spot.role, Role::Button));
         assert!(matches!(&spot.act, Act::Url(path) if path == &smooth_platform::util::system("DisplaySwitch.exe")));
@@ -998,8 +1005,12 @@ mod tests {
             // Whatever is chosen, the last row ends where the panel does.
             assert_eq!(out.spots.iter().map(|s| s.r.bottom()).fold(0.0, f32::max), h - PAD);
             let slider = out.spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::Volume))).unwrap().r;
+            let list = out.body.map(|b| (b.0, easel.draw(&st, ctx, (b.0.w, b.1), |ui| body(ui, Quick::Main)).spots));
             let above = out.spots.iter().filter(|s| s.r.bottom() <= slider.y && s.r.w > 100.0).count();
-            let below = out.spots.iter().filter(|s| s.r.y >= slider.bottom() && s.r.h == SMALL.1).count();
+            let below = list.map_or(0, |(area, all)| {
+                assert!(area.y >= slider.bottom() && all.last().unwrap().r.bottom() == area.h, "there is nothing to scroll");
+                all.len()
+            });
             let wide = Tile::ALL[..n].iter().filter(|t| t.wide()).count();
             assert_eq!((above, below), (wide, n - wide));
         }
