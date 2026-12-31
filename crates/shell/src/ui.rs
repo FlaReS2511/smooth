@@ -246,6 +246,9 @@ pub struct Out {
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,
+    /// The mark of Claude while it works, and what it does.
+    pub spark: Option<Rect>,
+    pub shimmer: Option<(Rect, String, TextStyle)>,
     /// A line that changes now and then, as the words of a song do: each gives way to the next.
     pub verse: Option<(Rect, String, TextStyle)>,
     /// What belongs in the middle of the scrolled part.
@@ -264,7 +267,8 @@ impl Out {
         self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
         self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
         self.wave.iter_mut().for_each(|w| flip(&mut w.0));
-        self.marquee.iter_mut().chain(&mut self.verse).for_each(|t| flip(&mut t.0));
+        self.spark.iter_mut().for_each(flip);
+        self.marquee.iter_mut().chain(&mut self.verse).chain(&mut self.shimmer).for_each(|t| flip(&mut t.0));
     }
 }
 
@@ -321,6 +325,13 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     pub fn text(&self, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
         self.p.text(s, r, Self::style(size, weight, color, Align::Left));
+    }
+    /// What Claude does, in a light of its own, or that it `waits`.
+    pub fn doing(&mut self, s: &str, r: Rect, size: f32, waits: bool) {
+        if waits || self.st.saving() || !self.st.moves() {
+            return self.text(s, r, size, 400, if waits { self.c.warn } else { self.c.dim });
+        }
+        self.out.shimmer = Some((r, s.into(), Self::style(size, 400, self.c.dim, Align::Left)));
     }
     pub fn center(&self, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
         self.p.text(s, r, Self::style(size, weight, color, Align::Center));

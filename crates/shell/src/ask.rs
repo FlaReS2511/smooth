@@ -2,10 +2,10 @@
 //! terminal. They sign in by themselves; Smooth sees percentages and times.
 use smooth_core::chat::{self, Said};
 use smooth_core::usage::{self, Plan, Report};
-use smooth_platform::ask::{listen, talk, Next};
+use smooth_platform::ask::{converse, talk, Next};
 use smooth_platform::util;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -151,47 +151,108 @@ fn codex(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
     done.ok().and(answer).ok_or(Outcome::Silent)
 }
 
-/// An answer longer than this is not coming any more.
-const CHAT: Duration = Duration::from_secs(600);
+/// Even the longest work has an end, and somebody may take hours to say yes.
+const CHAT: Duration = Duration::from_secs(24 * 3600);
 /// Pieces of the answer that come faster than this are shown together.
 const PIECES: Duration = Duration::from_millis(60);
-const HOW: &str = "You are Claude, answering in a small chat panel on the user's desktop. Answer in the language of the user, briefly unless asked for more. \
-Write plain text without Markdown, as it is not rendered. You have no tools here: you cannot open files, run commands or look things up.";
+const HOW: &str = "The user talks to you through a small chat panel on the desktop. It shows plain text only, so write without Markdown, and keep answers short unless asked for more.";
 
-/// One question and its answer, `session` being the conversation it goes on with. It has no tools, so it can do nothing but talk. The last thing
-/// said is always an end.
-pub fn chat(text: &str, session: Option<&str>, stop: &AtomicBool, mut hear: impl FnMut(Said)) {
+/// What to ask, and how.
+pub struct Job {
+    pub text: String,
+    pub session: Option<String>,
+    pub folder: String,
+    pub model: String,
+    pub effort: String,
+    pub mode: String,
+}
+impl Job {
+    /// The settings of the user are left out, as they may lead to another server, and so are those of a project if its folder is that of the user:
+    /// they are in the same file.
+    fn args(&self, home: &str) -> Vec<&str> {
+        let same = |a: &str, b: &str| a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'));
+        let sources = if self.folder.is_empty() || same(&self.folder, home) { "" } else { "project,local" };
+        let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
+        args.extend(["--permission-prompt-tool", "stdio", "--setting-sources", sources, "--append-system-prompt", HOW]);
+        args.extend(["--permission-mode", if self.mode.is_empty() { "default" } else { &self.mode }]);
+        for (name, value) in [("--model", self.model.as_str()), ("--effort", &self.effort), ("--resume", self.session.as_deref().unwrap_or_default())] {
+            if !value.is_empty() {
+                args.extend([name, value]);
+            }
+        }
+        args
+    }
+}
+
+/// Which models the plan has. Nothing is asked of any of them.
+pub fn models(hear: impl FnOnce(Vec<chat::Model>)) {
+    let Ok(exe) = find_claude() else { return };
+    let args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--safe-mode", "--no-session-persistence", "--tools", "", "--setting-sources", ""];
+    let mut found = None;
+    let _ = talk(&exe, &args, &util::data_dir(), PATIENCE, Some(chat::HELLO), |line| {
+        found = chat::hear(line).into_iter().find_map(|s| if let Said::Models(m) = s { Some(m) } else { None });
+        if found.is_some() {
+            Next::End
+        } else {
+            Next::Listen
+        }
+    });
+    if let Some(m) = found {
+        hear(m);
+    }
+}
+fn now_text(t: i64) -> String {
+    let d = smooth_core::date::Date::of(t);
+    let m = t.rem_euclid(86_400) / 60;
+    format!("{:02}:{:02} on {}-{:02}-{:02}", m / 60, m % 60, d.y, d.m, d.d)
+}
+/// One question and its answer, with everything Claude Code does for it. What the user says in between comes through `more`; without anybody there
+/// it is stopped. The last thing said is always an end.
+pub fn chat(job: &Job, more: &Receiver<String>, mut hear: impl FnMut(Said)) {
     let exe = match find_claude() {
         Ok(exe) => exe,
         Err(Outcome::Old) => return hear(Said::End(Some("This Claude Code is too old. Update it first.".into()))),
         Err(_) => return hear(Said::End(Some("Claude Code is not on this PC.".into()))),
     };
-    let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
-    args.extend(["--safe-mode", "--disable-slash-commands", "--tools", "", "--setting-sources", "", "--model", "sonnet", "--system-prompt", HOW]);
-    args.extend(session.iter().flat_map(|s| ["--resume", s]));
+    let home = var("USERPROFILE").unwrap_or_else(util::data_dir);
+    let dir = if job.folder.is_empty() { home.clone() } else { PathBuf::from(&job.folder) };
+    if !dir.is_dir() {
+        return hear(Said::End(Some("This folder is not there any more. Choose another one.".into())));
+    }
+    let home = home.to_string_lossy();
     let (mut piece, mut at, mut end) = (String::new(), Instant::now(), None);
-    let done = listen(&exe, &args, &util::data_dir(), CHAT, &chat::question(text), stop, |line| match chat::hear(line) {
-        Some(Said::Text(t)) => {
-            piece += &t;
-            if at.elapsed() >= PIECES {
+    let done = converse(&exe, &job.args(&home), &dir, CHAT, &format!("{}\n{}", chat::HELLO, chat::question(&job.text, &now_text(util::local_now()))), more, |line| {
+        for said in chat::hear(line) {
+            if let Said::Text(t) = said {
+                piece += &t;
+                if at.elapsed() >= PIECES {
+                    hear(Said::Text(std::mem::take(&mut piece)));
+                    at = Instant::now();
+                }
+                continue;
+            }
+            if !piece.is_empty() {
                 hear(Said::Text(std::mem::take(&mut piece)));
-                at = Instant::now();
+            }
+            match said {
+                Said::End(e) => {
+                    end = Some(e);
+                    return Next::Bye;
+                }
+                s => hear(s),
             }
         }
-        Some(Said::End(e)) => end = Some(e),
-        Some(s) => hear(s),
-        None => {}
+        Next::Listen
     });
     if !piece.is_empty() {
         hear(Said::Text(piece));
     }
-    hear(Said::End(match end {
-        Some(e) => e,
-        None if stop.load(SeqCst) => None,
-        None => Some(match done {
-            Err(e) => format!("Claude Code did not start: {e}"),
-            Ok(_) => "No answer came. A new chat may help.".into(),
-        }),
+    hear(Said::End(match (end, done) {
+        (Some(e), _) => e,
+        (None, Err(e)) => Some(format!("Claude Code did not start: {e}")),
+        (None, Ok(true)) => Some("No answer came. A new chat may help.".into()),
+        // Whoever has stopped it knows.
+        (None, Ok(false)) => (!matches!(more.try_recv(), Err(TryRecvError::Disconnected))).then(|| "No answer came. A new chat may help.".into()),
     }));
 }
 
@@ -301,6 +362,22 @@ mod tests {
         assert_eq!(of(&["2.1.99", "2.1.358.0", "2.1.217"]), Ok("2.1.358.0".into()));
         assert_eq!((of(&["2.1.168", "1.9.999"]), of(&["2.1.169"])), (Err(Outcome::Old), Ok("2.1.169".into())));
         assert_eq!((of(&[]), of(&["", "2.1", "2.x.400"])), (Err(Outcome::Missing), Err(Outcome::Missing)));
+    }
+    #[test]
+    fn the_file_with_the_settings_of_the_user_is_never_read() {
+        let mut j = Job { text: "x".into(), session: None, folder: String::new(), model: String::new(), effort: String::new(), mode: String::new() };
+        let sources = |j: &Job| {
+            let a = j.args(r"C:\Users\Me");
+            a[a.iter().position(|x| *x == "--setting-sources").unwrap() + 1].to_string()
+        };
+        assert_eq!(sources(&j), "");
+        j.folder = r"c:\users\me\".into();
+        assert_eq!(sources(&j), "");
+        j.folder = r"C:\Users\Me\project".into();
+        assert_eq!(sources(&j), "project,local");
+        assert!(!j.args("").contains(&"--resume") && !j.args("").contains(&"--model"));
+        (j.session, j.model) = (Some("s".into()), "opus".into());
+        assert!(j.args("").ends_with(&["--model", "opus", "--resume", "s"]));
     }
     /// A program that does this, in a folder of its own.
     fn fake(name: &str, script: &str) -> (PathBuf, PathBuf) {

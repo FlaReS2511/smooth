@@ -118,6 +118,10 @@ pub enum Menu {
     Reset(Page),
     /// How much of the limits is on the bar.
     Limits,
+    /// Where Claude works, which one and how, and what it may do.
+    ChatFolder,
+    ChatModel,
+    ChatMode,
     Stash(u64),
     /// Whoever sent a notification, or only flashed.
     Sender(String, bool),
@@ -404,6 +408,15 @@ pub enum Act {
     /// Enough of this answer.
     ChatStop,
     ChatNew,
+    /// Work in this folder. `None`: choose one first.
+    ChatFolder(Option<String>),
+    ChatModel(String),
+    ChatEffort(String),
+    ChatMode(String),
+    /// What it waits for may be done, or not.
+    ChatAllow(smooth_core::chat::Word),
+    /// The answer to its question.
+    ChatPick(String),
     Quit,
     RestartExplorer,
 }
@@ -490,6 +503,8 @@ pub enum To {
     /// A file that was downloaded.
     File(String),
     Update,
+    /// Claude, in the chat.
+    Chat,
     /// A timer that is over; whether it was one to focus.
     Timer(bool),
     /// Something in the calendar, with the address if it is a video call.
@@ -568,6 +583,8 @@ const SILENCE: Duration = Duration::from_secs(300);
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pill {
+    /// Claude is at work for the user, or waits for a word.
+    Chat,
     /// Agents that wait or work, when there is nothing else to tell.
     Agents,
     Volume,
@@ -1354,7 +1371,9 @@ impl State {
     }
     /// What it shows when nothing has just happened. That can last for hours.
     pub fn pill_rest(&self) -> Pill {
-        if self.timer.is_some() {
+        if self.chat.busy {
+            Pill::Chat
+        } else if self.timer.is_some() {
             Pill::Timer
         } else if self.music().is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
             Pill::Media
@@ -1392,6 +1411,7 @@ impl State {
     pub fn pill_news(&self) -> Option<String> {
         match self.pill_rest() {
             Pill::Timer => self.timer.as_ref().map(|t| format!("timer{}{}", t.focus, t.total)),
+            Pill::Chat => Some(format!("chat{}{}", self.chat.run, self.chat.asks.is_empty())),
             Pill::Agents => self.busy_agents().first().map(|a| format!("{}{}", a.id, a.phase.waits())),
             Pill::Next(start, title) => Some(format!("{start}{title}")),
             Pill::Media => Some("music".into()),

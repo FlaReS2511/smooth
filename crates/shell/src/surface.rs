@@ -4,7 +4,7 @@ use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, fade_late, go, go_at, scale, zoom};
-use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
+use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Shimmer, Spark, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
@@ -250,6 +250,11 @@ impl Body {
     fn middle(&mut self, cx: &Cx, w: &What) -> Result<()> {
         let before = std::mem::replace(&mut self.centre, self.out.centre);
         let Some(r) = self.centre.filter(|_| before != self.centre) else { return Ok(()) };
+        // The end of something that grows is only followed by somebody who was there. Another one, further along, begins anew.
+        let grows = |b: &Rect| b.h == 0.0 && r.h == 0.0 && b.x == r.x;
+        if before.filter(grows).is_some_and(|b| self.scroll + 60.0 < b.y - self.area.h) {
+            return Ok(());
+        }
         let to = (r.cy() - self.area.h / 2.0).clamp(0.0, self.limit());
         if to == self.scroll {
             return Ok(());
@@ -469,6 +474,8 @@ pub struct Page {
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
     marquee: Option<(Rect, String, Marquee)>,
+    spark: Option<(Rect, bool, Spark)>,
+    shimmer: Option<(Rect, String, Shimmer)>,
     verse: Option<(Rect, String, Verse)>,
     sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
@@ -517,6 +524,8 @@ impl Page {
             caret: None,
             wave: None,
             marquee: None,
+            spark: None,
+            shimmer: None,
             verse: None,
             sprites: HashMap::new(),
             gone: vec![],
@@ -720,6 +729,39 @@ impl Page {
                 if let Some(m) = self.marquee.take() {
                     self.part_out(cx, m.2.visual.cast()?, soft)?;
                 }
+            }
+        }
+        // The compositor moves these by itself, and only while they are there.
+        let moves = !cx.motion.reduced && !cx.st.saving();
+        let spark = self.out.spark.map(|r| (px(r, k), moves));
+        if self.spark.as_ref().map(|s| (s.0, s.1)) != spark {
+            if let Some(s) = self.spark.take() {
+                self.part_out(cx, s.2.visual.cast()?, soft)?;
+            }
+            if let Some((r, moves)) = spark {
+                let s = Spark::new(cx.gfx, r, k, views::marks::CLAUDE, moves, |p| views::marks::draw(p, "claude", p.area(), views::marks::CLAUDE))?;
+                fade(&s.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                kids.InsertAtTop(&s.visual)?;
+                self.spark = Some((r, moves, s));
+            }
+        }
+        let shimmer = self.out.shimmer.clone().filter(|_| moves);
+        if self.shimmer.as_ref().map(|s| s.0) != shimmer.as_ref().map(|s| px(s.0, k)) {
+            if let Some(s) = self.shimmer.take() {
+                self.part_out(cx, s.2.visual.cast()?, soft)?;
+            }
+        }
+        if let Some((r, t, s)) = shimmer {
+            let r = px(r, k);
+            if self.shimmer.is_none() {
+                let new = Shimmer::new(cx.gfx, r, k, (s.color, views::marks::CLAUDE))?;
+                fade(&new.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                kids.InsertAtTop(&new.visual)?;
+                self.shimmer = Some((r, String::new(), new));
+            }
+            if let Some(old) = self.shimmer.as_mut().filter(|o| o.1 != t) {
+                old.2.show(k, &t, s, cx.st.rtl)?;
+                old.1 = t;
             }
         }
         match self.out.verse.clone() {

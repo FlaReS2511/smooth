@@ -1248,7 +1248,7 @@ fn ai(l: &mut List) {
         c.ai.ask_claude = !(c.ai.claude && c.ai.ask_claude);
         c.ai.claude |= c.ai.ask_claude;
     });
-    l.toggle(super::chat::TITLE, "A panel for short questions, in the menu of the bar and in AI limits. It uses your plan", cfg.ai.chat, |c| c.ai.chat ^= true);
+    l.toggle(super::chat::TITLE, "In the menu of the bar and in AI limits. It can work in a folder, and uses your plan", cfg.ai.chat, |c| c.ai.chat ^= true);
     l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| {
         c.ai.codex ^= true;
         c.ai.ask_codex &= c.ai.codex;

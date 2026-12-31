@@ -599,12 +599,44 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::Device(id));
                 self.dirty |= topic::SOUND;
             }
-            Act::ChatStop => self.chat_stop.store(true, std::sync::atomic::Ordering::SeqCst),
+            Act::ChatStop => self.chat_to = None,
             Act::ChatNew => {
-                self.chat_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.chat_to = None;
                 self.st.chat.clear();
                 self.set_field(Some(Field::Chat));
-                self.dirty |= topic::VIEW;
+                self.chat_changed();
+            }
+            Act::ChatFolder(None) => {
+                let link = self.link.clone();
+                util::thread("pick", move || {
+                    if let Some(f) = crate::pick::folder() {
+                        link.send(jobs::Msg::ChatFolder(f));
+                    }
+                });
+            }
+            Act::ChatFolder(Some(f)) => {
+                self.st.chat.go(&f);
+                self.chat_changed();
+            }
+            Act::ChatModel(m) => {
+                self.st.chat.model = m;
+                self.chat_changed();
+            }
+            Act::ChatEffort(e) => {
+                self.st.chat.effort = e;
+                self.chat_changed();
+            }
+            Act::ChatMode(m) => {
+                self.st.chat.mode = m;
+                self.chat_changed();
+            }
+            Act::ChatAllow(word) => {
+                let answer = self.st.chat.allow(word);
+                self.chat_say(answer);
+            }
+            Act::ChatPick(p) => {
+                let answer = self.st.chat.pick(&p);
+                self.chat_say(answer);
             }
             Act::Mixer => {
                 self.st.mixer ^= true;
@@ -1015,15 +1047,16 @@ impl App {
             Field::Search | Field::Filter | Field::Clips | Field::Find => {}
             Field::FolderName => self.set_field(None),
             Field::Chat => {
-                if !self.st.chat.ask(&text) {
-                    return;
+                if self.st.chat.asks.first().is_some_and(|a| a.question().is_some()) {
+                    if !text.is_empty() {
+                        let answer = self.st.chat.pick(&text);
+                        clear(self);
+                        self.chat_say(answer);
+                    }
+                } else if self.st.chat.ask(&text) {
+                    clear(self);
+                    self.chat_begin(text);
                 }
-                clear(self);
-                self.dirty |= topic::VIEW;
-                // The one before may still be told to stop.
-                self.chat_stop = Default::default();
-                let (link, stop, run, session) = (self.link.clone(), self.chat_stop.clone(), self.st.chat.run, self.st.chat.session.clone());
-                util::thread("chat", move || crate::ask::chat(&text, session.as_deref(), &stop, |said| link.send(jobs::Msg::Chat(run, said))));
             }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();

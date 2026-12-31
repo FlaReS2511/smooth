@@ -3,6 +3,7 @@ use crate::search;
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::painter::Shared;
+use smooth_core::chat::{folder_name, MODES};
 use smooth_core::config::{AtRest, Bar, Calendar, Config, DateShows, Detail, Engine};
 use smooth_core::i18n::tr;
 use smooth_core::jumps;
@@ -314,6 +315,23 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             };
             std::iter::once(line("", tr("Automatic"))).chain(st.cards().iter().map(|c| line(c, c))).collect()
         }
+        Menu::ChatFolder => {
+            let line = |f: &str| i(if st.chat.folder == f { g::CHECK } else { NONE }, folder_name(f), Act::ChatFolder(Some(f.into())));
+            let mut v = vec![];
+            if !st.chat.folder.is_empty() {
+                v.push(line(&st.chat.folder));
+            }
+            v.extend(st.chat.folders().into_iter().map(line));
+            v.extend([line(""), None, i(g::FOLDER, "Choose a folder…", Act::ChatFolder(None))]);
+            v
+        }
+        Menu::ChatModel => {
+            let mut v: Vec<_> = st.chat.choices().into_iter().map(|(id, name)| i(if st.chat.model == id { g::CHECK } else { NONE }, name, Act::ChatModel(id.into()))).collect();
+            v.push(None);
+            v.extend(st.chat.efforts().into_iter().map(|(id, name)| i(if st.chat.effort == id { g::CHECK } else { NONE }, name, Act::ChatEffort(id.into()))));
+            v
+        }
+        Menu::ChatMode => MODES.iter().map(|(id, name)| i(if st.chat.mode == *id { g::CHECK } else { NONE }, name, Act::ChatMode((*id).into()))).collect(),
         Menu::Limits => {
             let now = st.cfg.ai.detail;
             let line = |(which, label): (Detail, &str)| i(if now == which { g::CHECK } else { NONE }, label, Act::Set(std::rc::Rc::new(move |c| c.ai.detail = which)));

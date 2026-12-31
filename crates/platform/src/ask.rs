@@ -1,12 +1,12 @@
 //! Asking another program something: start it without a window, talk to it line by line, and be sure that it and everything it started
 //! is gone afterwards.
+use std::cell::Cell;
 use std::io::{BufRead, BufReader, Error, Read, Result, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -15,7 +15,11 @@ use windows::Win32::System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW};
 
 /// More than any answer worth waiting for.
 const MOST: u64 = 8 << 20;
-/// How often somebody who may stop it is asked.
+/// The same for a conversation, of which nothing is kept here.
+const TALK: u64 = 4 << 30;
+/// How long a program may take to end once nobody has anything to say.
+const PARTING: Duration = Duration::from_secs(10);
+/// How often to look whether there is something to pass on.
 const LOOK: Duration = Duration::from_millis(100);
 
 /// What to do about a line the program printed.
@@ -24,6 +28,8 @@ pub enum Next {
     Say(String),
     /// That was all.
     End,
+    /// Nothing more to say. It may take its time to end.
+    Bye,
 }
 
 /// Programs that end together. Windows ends them when the last handle is closed, so also if this program dies.
@@ -56,16 +62,13 @@ impl Drop for Job {
 pub fn talk(exe: &Path, args: &[&str], dir: &Path, time: Duration, first: Option<&str>, hear: impl FnMut(&str) -> Next) -> Result<bool> {
     run(exe, args, dir, time, first, None, hear)
 }
-/// The same with only one thing to say, and somebody who may not want to hear the rest: it ends soon after `stop` is set.
-pub fn listen(exe: &Path, args: &[&str], dir: &Path, time: Duration, say: &str, stop: &AtomicBool, mut hear: impl FnMut(&str)) -> Result<bool> {
-    run(exe, args, dir, time, Some(say), Some(stop), |l| {
-        hear(l);
-        Next::Listen
-    })
+/// The same with somebody who has more to say in between. It is ended soon after nobody can say anything through `more` any longer.
+pub fn converse(exe: &Path, args: &[&str], dir: &Path, time: Duration, first: &str, more: &Receiver<String>, hear: impl FnMut(&str) -> Next) -> Result<bool> {
+    run(exe, args, dir, time, Some(first), Some(more), hear)
 }
-fn run(exe: &Path, args: &[&str], dir: &Path, time: Duration, first: Option<&str>, stop: Option<&AtomicBool>, mut hear: impl FnMut(&str) -> Next) -> Result<bool> {
-    let until = Instant::now() + time;
-    let left = || until.saturating_duration_since(Instant::now());
+fn run(exe: &Path, args: &[&str], dir: &Path, time: Duration, first: Option<&str>, more: Option<&Receiver<String>>, mut hear: impl FnMut(&str) -> Next) -> Result<bool> {
+    let until = Cell::new(Instant::now() + time);
+    let left = || until.get().saturating_duration_since(Instant::now());
     let job = Job::new().map_err(Error::other)?;
     let mut c = Command::new(exe);
     c.args(args).current_dir(dir).stdin(if first.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -80,10 +83,11 @@ fn run(exe: &Path, args: &[&str], dir: &Path, time: Duration, first: Option<&str
         let _ = p.wait();
         return Err(Error::other(e));
     }
+    let most = if more.is_some() { TALK } else { MOST };
     let (tx, rx) = channel::<Vec<u8>>();
     if let Some(out) = p.stdout.take() {
         crate::util::thread("answer", move || {
-            let mut out = BufReader::new(out.take(MOST));
+            let mut out = BufReader::new(out.take(most));
             let mut line = vec![];
             // Ends with the last of the programs that could write here.
             while matches!(out.read_until(b'\n', &mut line), Ok(1..)) && tx.send(std::mem::take(&mut line)).is_ok() {}
@@ -93,19 +97,25 @@ fn run(exe: &Path, args: &[&str], dir: &Path, time: Duration, first: Option<&str
     let mut mouth = p.stdin.take();
     let say = |m: &mut Option<ChildStdin>, t: &str| m.as_mut().is_some_and(|m| m.write_all(format!("{t}\n").as_bytes()).is_ok());
     let mut fine = first.is_none_or(|t| say(&mut mouth, t));
-    if stop.is_some() {
-        mouth = None;
-    }
     while fine {
-        if stop.is_some_and(|s| s.load(SeqCst)) {
-            fine = false;
-            break;
+        match more.map(|m| m.try_recv()) {
+            Some(Ok(t)) => fine = say(&mut mouth, &t),
+            Some(Err(TryRecvError::Disconnected)) => {
+                fine = false;
+                break;
+            }
+            _ => {}
         }
-        match rx.recv_timeout(if stop.is_some() { left().min(LOOK) } else { left() }) {
+        match rx.recv_timeout(if more.is_some() { left().min(LOOK) } else { left() }) {
             Ok(line) => match hear(String::from_utf8_lossy(&line).trim()) {
                 Next::Listen => {}
                 Next::Say(t) => fine = say(&mut mouth, &t),
                 Next::End => break,
+                Next::Bye => {
+                    mouth = None;
+                    // Whatever it left running does not stay behind.
+                    until.set(until.get().min(Instant::now() + PARTING));
+                }
             },
             Err(RecvTimeoutError::Disconnected) => {
                 fine = unsafe { WaitForSingleObject(HANDLE(p.as_raw_handle()), left().as_millis() as u32) }.0 == 0;
@@ -164,14 +174,18 @@ mod tests {
     fn ends_when_nobody_wants_to_hear_more() {
         let dir = folder("stops");
         let script = dir.join("stops.cmd");
-        std::fs::write(&script, "@set /p a=\r\n@echo %a%\r\n@ping -n 300 127.0.0.1 >nul\r\n").unwrap();
-        let (since, stop) = (Instant::now(), AtomicBool::new(false));
-        let mut heard = String::new();
-        let done = listen(&script, &[], &dir, Duration::from_secs(120), "one", &stop, |l| {
+        std::fs::write(&script, "@set /p a=\r\n@echo %a%\r\n@set /p b=\r\n@echo %b%\r\n@ping -n 300 127.0.0.1 >nul\r\n").unwrap();
+        let (since, (tx, rx)) = (Instant::now(), channel());
+        let (mut tx, mut heard) = (Some(tx), String::new());
+        let done = converse(&script, &[], &dir, Duration::from_secs(120), "one", &rx, |l| {
             heard += l;
-            stop.store(true, SeqCst);
+            match l {
+                "one" => drop(tx.as_ref().map(|t| t.send("two".into()))),
+                _ => tx = None,
+            }
+            Next::Listen
         });
-        assert!(!done.unwrap() && heard == "one" && since.elapsed().as_secs() < 60, "{heard}");
+        assert!(!done.unwrap() && heard == "onetwo" && since.elapsed().as_secs() < 60, "{heard}");
         let _ = std::fs::remove_dir_all(dir);
     }
     /// The program starts another one and waits for it. Both have to go, and what was said until then is kept.

@@ -13,6 +13,7 @@ use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::blink::{Blinks, REST};
+use smooth_core::chat::{By, Said};
 use smooth_core::color::Color;
 use smooth_core::config::{
     Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
@@ -169,6 +170,7 @@ const OWN: &str = "events.json";
 const STASH: &str = "stash.json";
 const SCREEN: &str = "screen.json";
 const HABITS: &str = "habits.json";
+const CHAT: &str = "chat.json";
 
 /// Where the agents of a program come from.
 #[derive(Default)]
@@ -191,6 +193,7 @@ pub struct Unsaved {
     pub stash: bool,
     pub screen: bool,
     pub habits: bool,
+    pub chat: bool,
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -278,8 +281,11 @@ pub struct App {
     watched: net::Watch,
     /// When the quick settings last asked how things are, for as long as they stay open.
     quick_asked: Option<Instant>,
-    /// Ends the answer of Claude that is on its way.
-    pub chat_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Tells Claude Code what the user says in between. Without this it is stopped.
+    pub chat_to: Option<std::sync::mpsc::Sender<String>>,
+    /// The screen on which it was asked. The pill stays there while it works.
+    chat_on: isize,
+    models_asked: bool,
     timers: Vec<(Tick, Instant)>,
     /// What to show if no other song follows.
     next_track: Option<media::Track>,
@@ -451,6 +457,7 @@ impl App {
         st.own = store::load(&file(OWN));
         st.stash = store::load_with(&file(STASH), vault::unseal);
         st.stash.most = Some(st.cfg.feeds.remember);
+        st.chat = store::load_with(&file(CHAT), vault::unseal);
         st.screen = store::load(&file(SCREEN));
         st.habits = store::load(&file(HABITS));
         st.contrast = util::contrast();
@@ -493,7 +500,9 @@ impl App {
             microphones: false,
             watched: Default::default(),
             quick_asked: None,
-            chat_stop: Default::default(),
+            chat_to: None,
+            chat_on: 0,
+            models_asked: false,
             timers: vec![],
             next_track: None,
             unsaved: Unsaved::default(),
@@ -1897,9 +1906,16 @@ impl App {
             // Not at once, as many write in pieces.
             Msg::MoreLimits => self.after(Tick::Limits, 1000),
             Msg::Chat(run, said) => {
-                if st.chat.take(run, said) {
-                    self.dirty |= topic::VIEW;
-                }
+                self.chat_heard(run, said);
+            }
+            Msg::ChatModels(m) => {
+                st.chat.models = m;
+                self.chat_changed();
+            }
+            Msg::ChatFolder(f) => {
+                st.chat.go(&f);
+                self.chat_changed();
+                self.open(What::Chat, Some(self.chat_on).filter(|m| *m != 0), None);
             }
             Msg::Release(a) => self.newest(a),
             Msg::Fetched(v) => {
@@ -2614,10 +2630,11 @@ impl App {
         let shot = st.shot.is_some_and(|s| s.until > now) || st.hint.as_ref().is_some_and(|h| h.until > now);
         let song = st.music().is_some() && st.song_until.is_some_and(|t| t > now);
         let typing = st.keyboard_until.is_some_and(|t| t > now);
+        let chat = st.chat.busy && self.chat_on == monitor;
         let level = [st.volume_until, st.light.map(|l| l.1)].into_iter().flatten().any(|t| t > now);
         let toast = st.cfg.alerts.card == Corner::Off && st.toast.as_ref().is_some_and(|t| t.until > now);
         let told = st.tells(monitor) && (code || toast);
-        level || (!full || st.cfg.alerts.over_full) && told || !full && (shot || song || typing)
+        level || (!full || st.cfg.alerts.over_full) && told || !full && (shot || song || typing || chat)
     }
     /// Where the pointer is on the desktop, or where a finger was a moment ago. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -2827,7 +2844,17 @@ impl App {
                 }
             }
             What::Clips => self.open_clips(),
-            What::Chat => self.set_field(Some(Field::Chat)),
+            What::Chat => {
+                if self.st.toast.take_if(|t| t.to == To::Chat).is_some() {
+                    self.dirty |= topic::NOTES;
+                }
+                self.set_field(Some(Field::Chat));
+                // Once, and then with every question.
+                if self.st.chat.models.is_empty() && !std::mem::replace(&mut self.models_asked, true) {
+                    let link = self.link.clone();
+                    util::thread("models", move || crate::ask::models(|m| link.send(Msg::ChatModels(m))));
+                }
+            }
             What::Home | What::Calendar => {
                 // Without the music card there would be no button to leave them.
                 if !self.st.cfg.home.media && self.st.tab == Tab::Lyrics {
@@ -3343,6 +3370,65 @@ impl App {
             jobs::agents(&self.link, by);
         }
     }
+    /// Ask Claude what was just written down as asked.
+    pub fn chat_begin(&mut self, text: String) {
+        let c = &self.st.chat;
+        let (run, session) = (c.run, c.now.session.clone());
+        let job = crate::ask::Job { text, session, folder: c.folder.clone(), model: c.model.clone(), effort: c.effort.clone(), mode: c.mode.clone() };
+        let (to, more) = std::sync::mpsc::channel();
+        self.chat_to = Some(to);
+        self.chat_on = self.shown.panel.as_ref().map_or(self.chat_on, |p| p.monitor);
+        let link = self.link.clone();
+        util::thread("chat", move || crate::ask::chat(&job, &more, |said| link.send(Msg::Chat(run, said))));
+        self.chat_changed();
+    }
+    pub fn chat_say(&mut self, answer: Option<String>) {
+        if let (Some(to), Some(a)) = (&self.chat_to, answer) {
+            let _ = to.send(a);
+        }
+        self.chat_changed();
+    }
+    /// It is written down, and shown wherever it can be seen.
+    pub fn chat_changed(&mut self) {
+        self.unsaved.chat = true;
+        self.after(Tick::Save, 2000);
+        self.dirty |= topic::VIEW | topic::PILL;
+        self.after(Tick::Look, 0);
+    }
+    fn chat_heard(&mut self, run: u32, said: Said) {
+        let news = matches!(said, Said::Ask(_) | Said::End(_));
+        let (was, waited) = (self.st.chat.doing().to_string(), self.st.chat.asks.len());
+        if !self.st.chat.take(run, said) {
+            return;
+        }
+        if self.panel() == Some(&What::Chat) {
+            self.dirty |= topic::VIEW;
+        }
+        if self.st.chat.doing() != was {
+            self.dirty |= topic::PILL;
+        }
+        if !news {
+            return;
+        }
+        self.chat_changed();
+        if !self.st.chat.busy {
+            self.chat_to = None;
+        }
+        if self.panel() == Some(&What::Chat) || self.quiet() || self.st.chat.busy && self.st.chat.asks.len() <= waited {
+            return;
+        }
+        let c = &self.st.chat;
+        let (title, body) = match (c.asks.first(), c.now.turns.last()) {
+            (Some(a), _) => (c.doing(), a.question().map_or(a.title.as_str(), |q| &q.text)),
+            (None, Some(t)) if t.by == By::Trouble => ("It did not work", t.text.as_str()),
+            (None, t) => ("Done", t.map_or("", |t| t.text.trim().lines().next().unwrap_or_default())),
+        };
+        let (title, body) = (title.to_string(), body.to_string());
+        self.say_long(&title, &body, To::Chat);
+        if let Some(t) = &mut self.st.toast {
+            t.note.app = "Claude".into();
+        }
+    }
     /// Agents have moved on. What matters most is told, unless the user is looking at it anyway.
     fn agents(&mut self, by: Maker, now: Option<Vec<Agent>>) {
         let known = std::mem::replace(&mut self.agents[by as usize].known, now.is_some());
@@ -3705,6 +3791,9 @@ impl App {
         if u.stash {
             ok &= serde_json::to_vec(&st.stash).is_ok_and(|b| to.write(file(STASH), b, vault::seal).is_ok());
         }
+        if u.chat {
+            ok &= serde_json::to_vec(&st.chat).is_ok_and(|b| to.write(file(CHAT), b, vault::seal).is_ok());
+        }
         if u.screen {
             ok &= to.save(file(SCREEN), &st.screen).is_ok();
         }
@@ -3727,6 +3816,7 @@ impl App {
             Some(STASH) => u.stash = true,
             Some(SCREEN) => u.screen = true,
             Some(HABITS) => u.habits = true,
+            Some(CHAT) => u.chat = true,
             _ => return,
         }
         self.after(Tick::Save, 30_000);

@@ -289,17 +289,34 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
             What::Update
         }
-        "chat" | "chat-empty" => {
-            use smooth_core::chat::Said;
-            if name == "chat" {
-                st.chat.ask("Thủ đô của Úc là gì?");
-                st.chat.take(1, Said::Text("Thủ đô của Úc là Canberra. Nhiều người nhầm với Sydney, vì đó là thành phố lớn nhất.".into()));
-                st.chat.take(1, Said::End(None));
-                st.chat.ask("Write me three sentences about why the sky is blue, please, so that this takes two lines.");
-                st.chat.take(2, Said::Text("Sunlight is made of all colours. ".repeat(14)));
+        "chat" | "chat-empty" | "chat-asks" | "chat-question" | "pill-chat" | "pill-chat-asks" => {
+            use smooth_core::chat::{hear, Said};
+            let ask = |tool: &str, input: &str, more: &str| {
+                hear(&format!(r#"{{"type":"control_request","request_id":"r","request":{{"subtype":"can_use_tool","tool_name":"{tool}","input":{input}{more}}}}}"#)).remove(0)
+            };
+            if name != "chat-empty" {
+                st.chat.folder = r"C:\Code\notes".into();
+                (st.chat.model, st.chat.effort) = ("opus".into(), "high".into());
+                st.chat.ask("Sửa lỗi ở trang cài đặt rồi chạy test nhé");
+                st.chat.take(1, Said::Text("Để mình xem file cài đặt trước.".into()));
+                for s in ["Look for settings", "Read settings.rs", "Read page.rs", "Read app.rs", "Edit settings.rs"] {
+                    st.chat.take(1, Said::Step(s.into()));
+                }
+            }
+            if name.ends_with("asks") {
+                let rules = r#","permission_suggestions":[{"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"cargo test *"}]}]"#;
+                st.chat.take(1, ask("Bash", r#"{"command":"cargo test --workspace","description":"Run all tests"}"#, rules));
+            }
+            if name == "chat-question" {
+                st.chat.take(1, ask("AskUserQuestion", r#"{"questions":[{"question":"Which colour should the button have?","options":[{"label":"Blue"},{"label":"Green"}]}]}"#, ""));
             }
             st.field = Some(Field::Chat);
-            What::Chat
+            if name.starts_with("pill") {
+                (st.track, st.code) = (None, None);
+                What::Island(Island::Pill)
+            } else {
+                What::Chat
+            }
         }
         "clips" | "clips-large" | "clips-picture" | "clips-pictures" | "clips-search" | "clips-empty" | "shot" | "pill-shot" => {
             copy(st);
@@ -819,13 +836,16 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
                 b.draw(p, b.place(s.r));
             }
         }
+        if let Some(r) = out.spark {
+            crate::views::marks::draw(p, "claude", r, crate::views::marks::CLAUDE);
+        }
         if let Some((r, c)) = out.wave {
             for i in 0..5 {
                 let h = r.h * [0.45, 0.8, 1.0, 0.6, 0.3][i];
                 p.fill(rect(r.x + i as f32 * 5.6, r.cy() - h / 2.0, 3.4, h), 1.7, c);
             }
         }
-        for (r, t, s) in out.marquee.iter().chain(&out.verse) {
+        for (r, t, s) in out.marquee.iter().chain(&out.verse).chain(&out.shimmer) {
             p.mirror(st.rtl);
             p.text(t, if st.rtl { r.mirror(p.size.0) } else { *r }, *s);
             p.mirror(false);

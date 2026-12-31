@@ -84,6 +84,8 @@ fn outlines(mark: &str, size: f32) -> Vec<Vec<(f32, f32)>> {
     };
     mark.split(';').map(points).collect()
 }
+/// The colour Claude is known by.
+pub const CLAUDE: Color = Color { r: 0.85, g: 0.47, b: 0.34, a: 1.0 };
 /// The mark of a service, or its first letter.
 pub fn draw(p: &Painter, maker: &str, r: Rect, col: Color) {
     match known(maker) {

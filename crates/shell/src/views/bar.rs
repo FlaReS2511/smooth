@@ -239,6 +239,7 @@ fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
     match i {
         Island::Pill => Some(match st.pill(monitor) {
             Pill::Toast => super::note::whole(st.toast.as_ref()?),
+            Pill::Chat => (pair("Claude", st.chat.doing()), Act::Toggle(What::Chat)),
             Pill::Agents => match st.busy_agents()[..] {
                 [a] => (pair(&a.title, doing(a.phase)), Act::Agent(a.id.clone())),
                 [a, ..] if a.by != Maker::T3 => (a.by.name().into(), Act::Agent(a.id.clone())),
@@ -1252,6 +1253,25 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 f.gap(20.0);
             }
         },
+        Pill::Chat => {
+            let waits = !st.chat.asks.is_empty();
+            f.gap(13.0);
+            f.add(20.0, |ui, r| {
+                let r = r.center(20.0, 20.0);
+                if waits {
+                    super::marks::draw(ui.p, "claude", r, c.warn);
+                } else {
+                    ui.out.spark = Some(r);
+                }
+            });
+            f.gap(11.0);
+            // It keeps its width while the steps change, or the whole bar would move with each of them.
+            f.add(170.0f32.min(ctx.w * 0.16), |ui, r| {
+                ui.text(smooth_core::chat::folder_name(&st.chat.folder), rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
+                ui.doing(st.chat.doing(), rect(r.x, 23.0, r.w, 16.0), 11.5, waits);
+            });
+            f.gap(18.0);
+        }
         Pill::Agents => {
             let list = st.busy_agents();
             let Some(a) = list.first() else { return };
@@ -1527,6 +1547,11 @@ fn brief(f: &mut Flow, st: &State, what: Pill) {
             }
             _ => f.add(PILL_H, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent)),
         },
+        Pill::Chat => {
+            f.gap(10.0);
+            f.add(26.0, |ui, r| super::marks::draw(ui.p, "claude", r.center(20.0, 20.0), if st.chat.asks.is_empty() { super::marks::CLAUDE } else { c.warn }));
+            f.gap(10.0);
+        }
         Pill::Agents => {
             let list = st.busy_agents();
             let waits = list.first().is_some_and(|a| a.phase.waits());
