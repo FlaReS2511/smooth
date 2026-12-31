@@ -37,7 +37,7 @@ pub fn mirrored(st: &State) -> bool {
 /// upright bar there is room enough without that.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
     let bar = &st.cfg.bar;
-    let (edge, margin) = (bar.edge, bar.distance);
+    let (edge, margin) = (st.edge_on(ctx.monitor), bar.distance);
     let (width, grown) = (edge.turn((ctx.w, ctx.h)).0, grown.filter(|_| !edge.upright()));
     let order: Vec<_> = st.islands_on(ctx.monitor).collect();
     let at = |i: Island| order.iter().position(|o| *o == i).unwrap_or(0);
@@ -202,7 +202,7 @@ fn within(ctx: Ctx, r: Rect) -> Rect {
     rect(near(r.x, ctx.w - r.w), near(r.y, ctx.h - r.h), r.w, r.h)
 }
 pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
-    let (edge, inset) = (st.cfg.bar.edge, inset(st, ctx.monitor));
+    let (edge, inset) = (st.edge_on(ctx.monitor), inset(st, ctx.monitor));
     let ((width, height), (len, deep)) = (edge.turn((ctx.w, ctx.h)), edge.turn(size));
     let len = len.min((width - 2.0 * MARGIN).max(1.0));
     let deep = deep.min((height - inset - MARGIN).max(1.0));
@@ -212,14 +212,14 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
 
 /// A panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
-    let (edge, screen) = (st.cfg.bar.edge, (ctx.w, ctx.h));
+    let (edge, screen) = (st.edge_on(ctx.monitor), (ctx.w, ctx.h));
     let (from, (len, deep)) = (edge.seat(screen, from), edge.turn(s));
     let off = from.far().max(st.cfg.bar.distance + bar::PILL_H - 3.0) + gap;
     within(ctx, edge.place(screen, Seat { at: from.middle() - len / 2.0, len, off, deep }))
 }
 /// A menu at a point: beside the pointer, where one reads on, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
-    let (edge, screen) = (st.cfg.bar.edge, (ctx.w, ctx.h));
+    let (edge, screen) = (st.edge_on(ctx.monitor), (ctx.w, ctx.h));
     let point = edge.seat(screen, rect(x, y, 0.0, 0.0));
     if point.off < strip(st) {
         return above(st, ctx, edge.place(screen, Seat { off: strip(st), ..point }), s, 4.0);
@@ -235,7 +235,7 @@ pub fn follow_island(edge: Edge, at: (f32, f32), was: Rect, is: Rect) -> (f32, f
 pub fn corner(st: &State, ctx: Ctx, c: Corner, s: (f32, f32)) -> Rect {
     let left = matches!(c, Corner::TopLeft | Corner::BottomLeft);
     let top = matches!(c, Corner::TopLeft | Corner::TopRight);
-    let far = |edge: Edge| if st.cfg.bar.edge == edge { strip(st) + MARGIN } else { MARGIN };
+    let far = |edge: Edge| if st.edge_on(ctx.monitor) == edge { strip(st) + MARGIN } else { MARGIN };
     let x = if left { far(Edge::Left) } else { ctx.w - s.0 - far(Edge::Right) };
     rect(x, if top { far(Edge::Top) } else { ctx.h - s.1 - far(Edge::Bottom) }, s.0, s.1)
 }
@@ -739,6 +739,25 @@ mod tests {
                 let last = edge.turn((ctx.w, ctx.h)).0 - seat(v[v.len() - 1].1).end();
                 assert_eq!((pill.off, seat(v[0].1).at, last), (distance, distance, distance), "{edge:?}");
                 assert_eq!(strip(&st) - pill.far(), 4.0, "the windows end just above it");
+            }
+        }
+    }
+    #[test]
+    fn each_screen_has_its_bar_at_its_own_edge() {
+        let sh = Gfx::fonts().unwrap();
+        let (ctx, mut st) = screen(1920.0, 1080.0);
+        let display = |monitor: isize, key: &str| crate::state::Display { monitor, key: key.into(), name: key.into() };
+        st.displays = vec![display(1, "desk"), display(2, "above")];
+        st.cfg.bar.edge = Edge::Top;
+        st.cfg.bar.on_screen("desk", |s| s.edge = Some(Edge::Bottom));
+        for (monitor, low) in [(1, true), (2, false)] {
+            let mut ctx = Ctx { monitor, ..ctx };
+            let all = islands(&st, &sh, &mut ctx, None);
+            assert!(all.iter().all(|(_, r)| (r.cy() > 540.0) == low), "{all:?}");
+            // What opens is next to the bar, on the inner side.
+            let pill = all.iter().find(|p| p.0 == Island::Pill).unwrap().1;
+            for r in [popover(&st, ctx, pill, (400.0, 300.0)), above(&st, ctx, pill, (400.0, 300.0), 10.0)] {
+                assert!(if low { r.bottom() < pill.y } else { r.y > pill.bottom() }, "{r:?} {pill:?}");
             }
         }
     }

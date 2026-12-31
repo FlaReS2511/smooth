@@ -568,6 +568,9 @@ pub struct OnScreen {
     pub off: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide: Option<Hide>,
+    /// The top or the bottom. An upright bar is on the same side of every screen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge: Option<Edge>,
     /// Islands that are left out there.
     pub without: Vec<Island>,
 }
@@ -614,6 +617,11 @@ impl Bar {
     }
     pub fn hide_on(&self, screen: &str) -> Hide {
         self.screens.get(screen).and_then(|s| s.hide).unwrap_or(self.hide)
+    }
+    /// The edge the bar of this screen is at. Where one screen stands above another, the pointer does not stop at the edge between them.
+    pub fn edge_on(&self, screen: &str) -> Edge {
+        let own = self.screens.get(screen).and_then(|s| s.edge);
+        own.filter(|e| !e.upright() && !self.edge.upright()).unwrap_or(self.edge)
     }
     /// Whether an island that is on the bar is on that of this screen too.
     pub fn is_on(&self, i: Island, screen: &str) -> bool {
@@ -1797,6 +1805,15 @@ mod tests {
         assert!(c.bar.screens.is_empty());
         // One value of a newer version does not lose the others.
         assert!(Config::parse("[bar]\nedge = 'top'\n[bar.screens.tv]\nhide = 'later'").bar.edge == Edge::Top);
+    }
+    #[test]
+    fn a_screen_can_have_its_bar_at_the_other_edge() {
+        let mut c = Config::parse("[bar]\nedge = 'top'\n[bar.screens.desk]\nedge = 'bottom'\n[bar.screens.tv]\nedge = 'left'");
+        let on = |c: &Config| ["desk", "tv", "new"].map(|s| c.bar.edge_on(s));
+        assert_eq!(on(&c), [Edge::Bottom, Edge::Top, Edge::Top], "upright only together");
+        assert_eq!(on(&Config::parse(&toml::to_string_pretty(&c).unwrap())), on(&c));
+        c.bar.edge = Edge::Left;
+        assert_eq!(on(&c), [Edge::Left; 3]);
     }
     #[test]
     fn a_size_with_a_name_is_understood() {

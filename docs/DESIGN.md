@@ -156,6 +156,9 @@ Start, whatever we do. But it also tells everybody which window comes to the fro
 command its button has, and ours opens (`shell/start.rs`). While theirs is open, Windows gives the keyboard to nobody else, so it has to go first. If
 ours was open already, the key was meant to close it, and it stays closed. Win+E and the like, and Alt+Tab, are left to Windows there.
 
+Theirs would be seen for a quarter of a second then. Its window is only put away while it is closed, so `platform/veil.rs` makes it transparent
+beforehand, for as long as the key is ours. So ours can be shown at once, and gets the keyboard when theirs is gone. If theirs does not close, it can be seen again. The guard and `--restore` give it back too.
+
 Who wants the Start menu of Windows can have it. Then the hook leaves Win alone and Ctrl+Esc to Windows, nothing is closed any more, and our button
 presses Ctrl+Esc: a hidden taskbar may not listen to its own command.
 

@@ -3,6 +3,18 @@
 <p align="center">A shell for Windows 11: a floating bar of glass islands, and one pill that grows into whatever you need.</p>
 <p align="center"><a href="https://github.com/fursonek/smooth/releases/latest">Download</a> · <a href="https://discord.gg/ypYdthMUR6">Discord</a> · <a href="CHANGELOG.md">What is new</a></p>
 
+> **This is a modified copy** of [fursonek/smooth](https://github.com/fursonek/smooth), based on 0.7.1 and changed in December 2026. It is not
+> the official version. What is different:
+>
+> - **Sound output:** the speaker on the bar is a button of its own that opens the list of outputs and the volume of each app. It is also in the
+>   menu of a right click on the bar.
+> - **Win over a program that runs as administrator** (many games): the Start menu of Windows no longer flashes before the one of Smooth, which
+>   also opens sooner. The first letters can get lost if you type at once.
+> - **Several screens:** each one can have its bar at the top or at the bottom, under *Settings → Bar → Settings for*. That helps when one screen
+>   stands above another and the pointer slips across the edge.
+>
+> There is no ready-made program here: [build it yourself](#getting-it). *Update now* inside Smooth brings the official version, without these changes.
+
 ![Dark theme: quick settings, home panel and Start above the bar](docs/images/dark.jpg)
 
 Smooth takes the place of the taskbar, the Start menu, Alt+Tab and the quick settings. It is one native program

@@ -1687,6 +1687,7 @@ impl App {
                     self.after(Tick::Windows, 40);
                 }
             }
+            Msg::Windows(wins::Change::Start) => self.start_comes(),
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Banner) => {
                 self.to.notes(notify::Cmd::Look);
@@ -2055,6 +2056,9 @@ impl App {
             bits => all.into_iter().enumerate().filter(|(n, _)| bits >> n & 1 == 1).map(|m| m.1).collect(),
         }
     }
+    fn edges(&self, c: &Config) -> (Edge, Vec<Edge>) {
+        (c.bar.edge, self.st.displays.iter().map(|d| c.bar.edge_on(&d.key)).collect())
+    }
     fn with_bar(&self, c: &Config) -> Vec<usize> {
         c.bar.bars(&self.st.displays.iter().map(|d| d.key.as_str()).collect::<Vec<_>>())
     }
@@ -2269,6 +2273,7 @@ impl App {
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
         self.take_keys();
+        self.veil_start();
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         if on && g.replace_taskbar {
@@ -2292,8 +2297,12 @@ impl App {
         let c = &self.st.cfg;
         // Nothing else tells that a window was maximised by its button. A hidden bar at the top or the right has to know it
         // too, to leave the window in front its buttons.
-        let follow = |h: Hide| h == Hide::Covered || h == Hide::Always && matches!(c.bar.edge, Edge::Top | Edge::Right);
-        wins::FOLLOW.store(c.bar.backing == Backing::Filled || self.screens.iter().any(|s| follow(self.st.hide_on(s.m.id))), Relaxed);
+        let follow = |s: &Overlay| match self.st.hide_on(s.m.id) {
+            Hide::Covered => true,
+            Hide::Always => matches!(s.edge, Edge::Top | Edge::Right),
+            Hide::Never => false,
+        };
+        wins::FOLLOW.store(c.bar.backing == Backing::Filled || self.screens.iter().any(follow), Relaxed);
         let on = c.bar.reserve_space && c.general.replace_taskbar && !self.run.trial && !self.xbox;
         for s in &mut self.screens {
             s.reserve(&self.st, on && self.st.hide_on(s.m.id) == Hide::Never);
@@ -2507,7 +2516,10 @@ impl App {
         if changed {
             self.game = game;
             if game {
-                self.close(false);
+                // Unless it only seemed to be gone, while Start changed hands in front of it.
+                if !self.theirs.waits() {
+                    self.close(false);
+                }
                 self.take_keys();
             } else {
                 self.take_over();
@@ -2701,7 +2713,9 @@ impl App {
             // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
             let target = if matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
             let Some(bar) = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill))) else { return Some(s.anchor(&self.st)) };
-            let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
+            let of = |target: &What| bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
+            // The symbol for sound may be the only one there.
+            let button = of(target).or_else(|| of(&what));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
         let fresh = self.panel() != Some(&what);
@@ -2726,8 +2740,15 @@ impl App {
             self.prepare(&what);
         }
         self.dirty |= topic::VIEW;
+        // The Start menu of Windows lets go of it only once it is gone.
+        if !self.theirs.waits() {
+            self.take_keyboard(monitor);
+        }
+    }
+    /// Come to the front with what is open there.
+    pub fn take_keyboard(&mut self, monitor: isize) {
         // A game can keep recentering the pointer until it loses foreground focus.
-        let switcher = what == What::Switcher;
+        let switcher = self.panel() == Some(&What::Switcher);
         if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(wins::foreground()).is_some() || win::cursor_confined()) {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
                 let front = wins::foreground();
@@ -3507,7 +3528,7 @@ impl App {
             }
             self.after(Tick::Restyle, 25);
         }
-        if was.general.size != now.general.size || was.bar.edge != now.bar.edge || self.with_bar(&was) != self.with_bar(&now) {
+        if was.general.size != now.general.size || self.edges(&was) != self.edges(&now) || self.with_bar(&was) != self.with_bar(&now) {
             let open = self.shown.panel.clone();
             self.start_over();
             // Stay in the settings while trying things out.

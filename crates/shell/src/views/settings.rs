@@ -659,6 +659,15 @@ fn bar(l: &mut List) {
     let cfg = &st.cfg;
     if let Some(key) = only(l) {
         if has_bar(l, &key) {
+            // An upright bar is on the same side everywhere.
+            if !cfg.bar.edge.upright() {
+                let (now, all) = (cfg.bar.edge_on(&key), cfg.bar.edge);
+                let set = |e: Edge| -> Change {
+                    let key = key.clone();
+                    Rc::new(move |c: &mut Config| c.bar.on_screen(&key, |s| s.edge = (e != all).then_some(e)))
+                };
+                l.pick(tr("Place on the screen"), "", &[(tr("Bottom"), Edge::Bottom), (tr("Top"), Edge::Top)].map(|(name, e)| (name, now == e, set(e))));
+            }
             let (now, all) = (cfg.bar.hide_on(&key), cfg.bar.hide);
             // What is like on the other screens goes on following them.
             hiding(l, now, |h| {

@@ -834,6 +834,8 @@ pub enum Change {
     Banner,
     /// A window like the one Windows shows the volume in; which one.
     Bubble(isize),
+    /// The Start menu of Windows opens. It gets the keyboard only a while later.
+    Start,
 }
 
 /// Keep the banners of Windows off the screen, because we show what they say.
@@ -905,6 +907,7 @@ pub fn watch(post: Post<Change>) {
         }
         let what = match ev {
             EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED if (NO_BANNERS.load(Relaxed) || BANNERS.get().is_some()) && is_banner(h) => return banner(h, ev == EVENT_OBJECT_UNCLOAKED),
+            EVENT_OBJECT_UNCLOAKED if crate::veil::is_theirs(h) => Change::Start,
             EVENT_SYSTEM_FOREGROUND => {
                 follow(h);
                 Change::Foreground

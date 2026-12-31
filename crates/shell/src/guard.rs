@@ -51,6 +51,8 @@ pub fn give_back() {
     if let Some(rooms) = rooms {
         rooms.follow_soon();
     }
+    // Last, because the taskbar matters more.
+    smooth_platform::veil::restore();
 }
 
 /// The guard itself.
