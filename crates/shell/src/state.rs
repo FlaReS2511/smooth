@@ -41,6 +41,8 @@ pub enum What {
     Code,
     /// What was copied, to choose from.
     Clips,
+    /// A conversation with Claude.
+    Chat,
     /// The screenshot that was just taken.
     Shot,
     /// A new version, and what is new in it.
@@ -183,6 +185,8 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    /// The next question to Claude.
+    Chat,
     /// The search in the settings.
     Find,
 }
@@ -397,6 +401,9 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    /// Enough of this answer.
+    ChatStop,
+    ChatNew,
     Quit,
     RestartExplorer,
 }
@@ -747,6 +754,7 @@ pub struct State {
     pub day: Date,
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
+    pub chat: smooth_core::chat::Chat,
     pub field: Option<Field>,
     pub results: Vec<Hit>,
     pub start_folder: Option<u32>,
@@ -944,6 +952,7 @@ impl State {
             day: Date::of(now),
             month: false,
             drafts: Default::default(),
+            chat: Default::default(),
             field: None,
             results: vec![],
             start_folder: None,

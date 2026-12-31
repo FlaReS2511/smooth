@@ -480,7 +480,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "alerts.downloads",
         ],
         Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
-        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
+        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.chat", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
         Page::About => &["general.updates"],
@@ -1248,6 +1248,7 @@ fn ai(l: &mut List) {
         c.ai.ask_claude = !(c.ai.claude && c.ai.ask_claude);
         c.ai.claude |= c.ai.ask_claude;
     });
+    l.toggle(super::chat::TITLE, "A panel for short questions, in the menu of the bar and in AI limits. It uses your plan", cfg.ai.chat, |c| c.ai.chat ^= true);
     l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| {
         c.ai.codex ^= true;
         c.ai.ask_codex &= c.ai.codex;

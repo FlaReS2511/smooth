@@ -289,6 +289,18 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
             What::Update
         }
+        "chat" | "chat-empty" => {
+            use smooth_core::chat::Said;
+            if name == "chat" {
+                st.chat.ask("Thủ đô của Úc là gì?");
+                st.chat.take(1, Said::Text("Thủ đô của Úc là Canberra. Nhiều người nhầm với Sydney, vì đó là thành phố lớn nhất.".into()));
+                st.chat.take(1, Said::End(None));
+                st.chat.ask("Write me three sentences about why the sky is blue, please, so that this takes two lines.");
+                st.chat.take(2, Said::Text("Sunlight is made of all colours. ".repeat(14)));
+            }
+            st.field = Some(Field::Chat);
+            What::Chat
+        }
         "clips" | "clips-large" | "clips-picture" | "clips-pictures" | "clips-search" | "clips-empty" | "shot" | "pill-shot" => {
             copy(st);
             if name.ends_with("pictures") {

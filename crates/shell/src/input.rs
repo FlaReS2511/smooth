@@ -1264,6 +1264,7 @@ impl App {
             What::Start if self.st.start_folder.is_some() => None,
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
+            What::Chat => Some(Field::Chat),
             What::Settings(_) => Some(Field::Find),
             _ => None,
         }

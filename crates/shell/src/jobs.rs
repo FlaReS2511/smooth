@@ -113,6 +113,8 @@ pub enum Msg {
     Limits(Vec<Plan>, Found),
     /// One of the programs has answered, or a file with limits was written.
     MoreLimits,
+    /// What Claude says to the question with that number.
+    Chat(u32, smooth_core::chat::Said),
     Release(crate::update::Answer),
     /// How much of the new version is here, 0–1.
     Fetched(f32),

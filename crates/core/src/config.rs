@@ -1069,6 +1069,8 @@ pub struct Ai {
     /// Ask Claude Code itself, which starts it for a moment. The same for Codex.
     pub ask_claude: bool,
     pub ask_codex: bool,
+    /// A panel to talk with Claude, through Claude Code.
+    pub chat: bool,
     /// Read what Orca writes down.
     pub orca: bool,
     /// Files and https addresses with numbers of one's own.
@@ -1324,6 +1326,7 @@ impl Default for Ai {
             codex: true,
             ask_claude: false,
             ask_codex: false,
+            chat: false,
             orca: false,
             sources: vec![],
             number: Number::Fullest,

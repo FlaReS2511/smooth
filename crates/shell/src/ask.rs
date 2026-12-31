@@ -1,11 +1,13 @@
 //! Asks Claude Code and Codex how much of their limits is used. What they write down by themselves only changes while they are used in a
 //! terminal. They sign in by themselves; Smooth sees percentages and times.
+use smooth_core::chat::{self, Said};
 use smooth_core::usage::{self, Plan, Report};
-use smooth_platform::ask::{talk, Next};
+use smooth_platform::ask::{listen, talk, Next};
 use smooth_platform::util;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// They take one or two seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -147,6 +149,50 @@ fn codex(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
         }
     });
     done.ok().and(answer).ok_or(Outcome::Silent)
+}
+
+/// An answer longer than this is not coming any more.
+const CHAT: Duration = Duration::from_secs(600);
+/// Pieces of the answer that come faster than this are shown together.
+const PIECES: Duration = Duration::from_millis(60);
+const HOW: &str = "You are Claude, answering in a small chat panel on the user's desktop. Answer in the language of the user, briefly unless asked for more. \
+Write plain text without Markdown, as it is not rendered. You have no tools here: you cannot open files, run commands or look things up.";
+
+/// One question and its answer, `session` being the conversation it goes on with. It has no tools, so it can do nothing but talk. The last thing
+/// said is always an end.
+pub fn chat(text: &str, session: Option<&str>, stop: &AtomicBool, mut hear: impl FnMut(Said)) {
+    let exe = match find_claude() {
+        Ok(exe) => exe,
+        Err(Outcome::Old) => return hear(Said::End(Some("This Claude Code is too old. Update it first.".into()))),
+        Err(_) => return hear(Said::End(Some("Claude Code is not on this PC.".into()))),
+    };
+    let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
+    args.extend(["--safe-mode", "--disable-slash-commands", "--tools", "", "--setting-sources", "", "--model", "sonnet", "--system-prompt", HOW]);
+    args.extend(session.iter().flat_map(|s| ["--resume", s]));
+    let (mut piece, mut at, mut end) = (String::new(), Instant::now(), None);
+    let done = listen(&exe, &args, &util::data_dir(), CHAT, &chat::question(text), stop, |line| match chat::hear(line) {
+        Some(Said::Text(t)) => {
+            piece += &t;
+            if at.elapsed() >= PIECES {
+                hear(Said::Text(std::mem::take(&mut piece)));
+                at = Instant::now();
+            }
+        }
+        Some(Said::End(e)) => end = Some(e),
+        Some(s) => hear(s),
+        None => {}
+    });
+    if !piece.is_empty() {
+        hear(Said::Text(piece));
+    }
+    hear(Said::End(match end {
+        Some(e) => e,
+        None if stop.load(SeqCst) => None,
+        None => Some(match done {
+            Err(e) => format!("Claude Code did not start: {e}"),
+            Ok(_) => "No answer came. A new chat may help.".into(),
+        }),
+    }));
 }
 
 /// The newest Claude Code on this computer.

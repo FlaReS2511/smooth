@@ -278,6 +278,8 @@ pub struct App {
     watched: net::Watch,
     /// When the quick settings last asked how things are, for as long as they stay open.
     quick_asked: Option<Instant>,
+    /// Ends the answer of Claude that is on its way.
+    pub chat_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     timers: Vec<(Tick, Instant)>,
     /// What to show if no other song follows.
     next_track: Option<media::Track>,
@@ -491,6 +493,7 @@ impl App {
             microphones: false,
             watched: Default::default(),
             quick_asked: None,
+            chat_stop: Default::default(),
             timers: vec![],
             next_track: None,
             unsaved: Unsaved::default(),
@@ -1893,6 +1896,11 @@ impl App {
             }
             // Not at once, as many write in pieces.
             Msg::MoreLimits => self.after(Tick::Limits, 1000),
+            Msg::Chat(run, said) => {
+                if st.chat.take(run, said) {
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Msg::Release(a) => self.newest(a),
             Msg::Fetched(v) => {
                 if st.update.busy() {
@@ -2819,6 +2827,7 @@ impl App {
                 }
             }
             What::Clips => self.open_clips(),
+            What::Chat => self.set_field(Some(Field::Chat)),
             What::Home | What::Calendar => {
                 // Without the music card there would be no button to leave them.
                 if !self.st.cfg.home.media && self.st.tab == Tab::Lyrics {

@@ -599,6 +599,13 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::Device(id));
                 self.dirty |= topic::SOUND;
             }
+            Act::ChatStop => self.chat_stop.store(true, std::sync::atomic::Ordering::SeqCst),
+            Act::ChatNew => {
+                self.chat_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.st.chat.clear();
+                self.set_field(Some(Field::Chat));
+                self.dirty |= topic::VIEW;
+            }
             Act::Mixer => {
                 self.st.mixer ^= true;
                 self.dirty |= topic::SOUND;
@@ -693,7 +700,10 @@ impl App {
             }
             Act::Copy(t) => {
                 if self.copy(&t) {
-                    self.close(true);
+                    // One may want to read on there.
+                    if self.panel() != Some(&What::Chat) {
+                        self.close(true);
+                    }
                     self.say(tr("Copied"), &t);
                 }
             }
@@ -1004,6 +1014,17 @@ impl App {
         match f {
             Field::Search | Field::Filter | Field::Clips | Field::Find => {}
             Field::FolderName => self.set_field(None),
+            Field::Chat => {
+                if !self.st.chat.ask(&text) {
+                    return;
+                }
+                clear(self);
+                self.dirty |= topic::VIEW;
+                // The one before may still be told to stop.
+                self.chat_stop = Default::default();
+                let (link, stop, run, session) = (self.link.clone(), self.chat_stop.clone(), self.st.chat.run, self.st.chat.session.clone());
+                util::thread("chat", move || crate::ask::chat(&text, session.as_deref(), &stop, |said| link.send(jobs::Msg::Chat(run, said))));
+            }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 // On another day's page a day has to be named only to mean a different one.

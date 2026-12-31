@@ -175,6 +175,9 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             if !super::bar::opens_quick(st) {
                 v.extend([i(g::WIFI[4], tr("Quick settings"), Act::Open(What::Quick(Quick::Main))), None]);
             }
+            if st.cfg.ai.chat {
+                v.push(i(g::EDIT, super::chat::TITLE, Act::Open(What::Chat)));
+            }
             v.extend([
                 i(g::SPEAKER, tr("Sound"), Act::Open(What::Quick(Quick::Sound))),
                 None,
