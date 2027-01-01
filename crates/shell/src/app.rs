@@ -3,7 +3,7 @@
 use crate::ask::Audience;
 use crate::icons::FACE;
 use crate::jobs::{self, Link, Loader, Msg};
-use crate::overlay::{floats, in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
+use crate::overlay::{floats, holds, in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
 use crate::ui::g;
@@ -736,12 +736,11 @@ impl App {
         }
     }
 
-    /// Once the chat is closed the pill waits for Claude in the corner, until it is done and has said so. The panel opens again where the pill is.
+    /// Once the chat is closed the pill waits for Claude in the corner, until it is done. The panel opens again where the pill is.
     fn corner(&mut self) {
-        let news = || self.st.toast.as_ref().is_some_and(|t| t.to == To::Chat && t.until > Instant::now());
-        // The terminal needs the room there.
-        let corner = self.panel() == Some(&What::Terminal) || self.st.chat.busy || self.st.running().is_some() || news();
-        let open = self.shown.panel.as_ref().filter(|p| p.what == What::Chat).map(|p| (p.monitor, self.st.cornered(p.monitor)));
+        self.st.desk = self.panel() == Some(&What::Terminal);
+        let corner = self.st.desk || self.st.chat.busy || self.st.running().is_some();
+        let open = self.shown.panel.as_ref().and_then(|p| holds(&self.st, p, self.soft));
         if (std::mem::replace(&mut self.st.corner, corner), std::mem::replace(&mut self.st.chat_at, open)) != (corner, open) {
             self.dirty |= topic::PILL | topic::VIEW;
         }
@@ -2016,6 +2015,8 @@ impl App {
             }
             Msg::Term(run, n) => self.shell_says(run, n),
             Msg::Near(n) => self.near_heard(n),
+            Msg::Sessions(of, all) => self.sessions_heard(of, all),
+            Msg::Session(of, run, talk) => self.session_heard(of, run, talk),
             Msg::ChatModels(m, c) => {
                 st.chat.models = m;
                 // A conversation knows those of its folder too.
@@ -2028,6 +2029,7 @@ impl App {
             Msg::ChatFolder(f) => {
                 st.chat.go(&f);
                 self.chat_changed();
+                self.look_for_sessions();
                 self.open(What::Chat, Some(self.chat_on).filter(|m| *m != 0), None);
             }
             Msg::Release(a) => self.newest(a),
@@ -2964,6 +2966,7 @@ impl App {
                 self.st.letter.past = false;
                 self.set_field(Some(Field::Chat));
                 self.near_files();
+                self.look_for_sessions();
                 // Once, and then with every question.
                 if self.st.chat.models.is_empty() && !std::mem::replace(&mut self.models_asked, true) {
                     let link = self.link.clone();
@@ -3488,8 +3491,8 @@ impl App {
     /// Ask Claude what was just written down as asked.
     pub fn chat_begin(&mut self, text: String, with: Vec<smooth_core::letter::Extra>) {
         let c = &self.st.chat;
-        let (run, session) = (c.run, c.now.session.clone());
-        let job = crate::ask::Job { text, with, session, folder: c.folder.clone(), model: c.model.clone(), effort: c.effort.clone(), mode: c.mode.clone() };
+        let (run, session, copy) = (c.run, c.now.session.clone(), c.now.copy);
+        let job = crate::ask::Job { text, with, session, copy, folder: c.folder.clone(), model: c.model.clone(), effort: c.effort.clone(), mode: c.mode.clone() };
         let (to, more) = std::sync::mpsc::channel();
         self.chat_to = Some(to);
         self.chat_on = self.shown.panel.as_ref().map_or(self.chat_on, |p| p.monitor);

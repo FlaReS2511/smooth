@@ -3,7 +3,8 @@ use crate::letter::Carry;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::i18n::plural;
-use smooth_core::letter::{Extra, Waiting};
+use smooth_core::letter::{Extra, Past, Waiting};
+use smooth_core::session::Session;
 use smooth_core::{rect, Rect};
 
 const CHIP: f32 = 38.0;
@@ -105,14 +106,39 @@ pub fn names(ui: &Ui, with: &[String], mut r: Rect) {
     }
 }
 
+/// A conversation to go back to: one of the panel, or one Claude Code has kept.
+enum Row<'a> {
+    Own(&'a Past),
+    Kept(&'a Session),
+}
+/// The last one first.
+fn earlier(st: &State) -> Vec<Row<'_>> {
+    let at = |r: &Row| match r {
+        Row::Own(p) => p.talk.at,
+        Row::Kept(s) => s.at,
+    };
+    let mut all: Vec<_> = st.chat.earlier().map(Row::Own).chain(st.chat.unknown(&st.letter.sessions).map(Row::Kept)).collect();
+    all.sort_by_key(|r| std::cmp::Reverse(at(r)));
+    all
+}
+/// Whether they are to be seen: when they were asked for, and where nothing has been said yet.
+pub fn lists(st: &State) -> bool {
+    st.letter.past || st.chat.now.turns.is_empty() && !earlier(st).is_empty()
+}
+/// In a new conversation, those before it.
+pub fn before(ui: &mut Ui, mut a: Rect) {
+    ui.text(EARLIER, a.cut_top(24.0), 12.5, 600, ui.c.dim);
+    let n = earlier(ui.st).len();
+    ui.out.body = Some((a, (n as f32 * ROW).max(a.h)));
+}
 /// The earlier conversations, in place of the one that goes on.
 pub fn past(ui: &mut Ui, mut a: Rect, mut top: Rect) {
     ui.icon_button(top.cut_left(32.0), g::BACK, "Back to the chat", Act::Past(false));
     top.cut_left(6.0);
     ui.text(EARLIER, top, 15.0, 600, ui.c.text);
-    let n = ui.st.chat.earlier().count();
+    let n = earlier(ui.st).len();
     if n == 0 {
-        return ui.empty(a, g::HISTORY, "Nothing here yet", "A new chat leaves the one before it here");
+        return ui.empty(a, g::HISTORY, "Nothing here yet", "What you and Claude do in this folder is listed here");
     }
     a.cut_bottom(4.0);
     ui.out.body = Some((a, (n as f32 * ROW).max(a.h)));
@@ -122,21 +148,33 @@ pub fn past_body(ui: &mut Ui) {
     let mut a = ui.p.area();
     // Begins at its top, wherever the conversation was.
     ui.out.centre = Some(rect(-1.0, 0.0, a.w, 0.0));
-    for p in st.chat.earlier() {
+    for row in earlier(st) {
         let mut r = a.cut_top(ROW);
         let hit = rect(r.x, r.y + 1.0, r.w, r.h - 2.0);
-        let title = p.title();
-        ui.spot(hit, title, 12.0, Act::Back(p.id));
+        let (title, act) = match &row {
+            Row::Own(p) => (p.title(), Act::Back(p.id)),
+            Row::Kept(s) => (s.title.as_str(), Act::ChatSession(s.id.clone())),
+        };
+        ui.spot(hit, title, 12.0, act);
         r.cut_left(10.0);
         r.cut_right(6.0);
-        let x = r.cut_right(30.0);
-        ui.icon_button(x.center(30.0, 30.0), g::DELETE, &format!("Delete {title}"), Act::Forgotten(p.id)).tip = Some("Delete".into());
-        r.cut_right(6.0);
-        let asked = p.talk.turns.iter().filter(|t| t.by == smooth_core::chat::By::User).count();
-        let mut sub = plural(asked as u64, "question", "questions");
+        let (at, mut sub) = match &row {
+            Row::Own(p) => {
+                let x = r.cut_right(30.0);
+                ui.icon_button(x.center(30.0, 30.0), g::DELETE, &format!("Delete {title}"), Act::Forgotten(p.id)).tip = Some("Delete".into());
+                r.cut_right(6.0);
+                let asked = p.talk.turns.iter().filter(|t| t.by == smooth_core::chat::By::User).count();
+                (p.talk.at, plural(asked as u64, "question", "questions"))
+            }
+            Row::Kept(s) => {
+                let by = if s.app { "Claude app" } else { "Claude Code" };
+                let below = smooth_core::session::inside(&s.folder, &st.chat.folder).filter(|b| !b.is_empty() && !st.chat.folder.is_empty());
+                (s.at, below.map_or(by.into(), |b| format!("{by} · {b}")))
+            }
+        };
         // Older versions did not write down when.
-        if p.talk.at > 0 {
-            sub = format!("{} · {sub}", super::home::ago(st, p.talk.at));
+        if at > 0 {
+            sub = format!("{} · {sub}", super::home::ago(st, at));
         }
         let words = r.center(r.w, 38.0);
         ui.text(title, rect(words.x, words.y, words.w, 20.0), 13.5, 400, c.text);
@@ -176,7 +214,7 @@ mod tests {
         let (easel, mut st, ctx) = (Easel::new(), state(), screen(1080.0));
         let see = |st: &State| easel.draw(st, ctx, chat::size(st, ctx), chat::draw);
         let opens = |st: &State| has(&see(st).spots, |a| matches!(a, Act::Past(true)));
-        assert!(!opens(&st));
+        assert!(opens(&st), "Claude Code may have some");
         st.chat.ask("One");
         st.chat.take(1, Said::End(None));
         st.chat.clear();

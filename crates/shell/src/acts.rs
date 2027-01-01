@@ -623,6 +623,7 @@ impl App {
                     self.chat_changed();
                 }
             }
+            Act::ChatSession(id) => self.open_session(&id),
             Act::Forgotten(id) => {
                 self.st.chat.forget(id);
                 self.chat_changed();
@@ -632,6 +633,7 @@ impl App {
                 self.st.chat.clear();
                 self.set_field(Some(Field::Chat));
                 self.chat_changed();
+                self.look_for_sessions();
             }
             Act::TermEnd => {
                 self.st.term = None;
@@ -663,6 +665,7 @@ impl App {
             Act::ChatFolder(Some(f)) => {
                 self.st.chat.go(&f);
                 self.chat_changed();
+                self.look_for_sessions();
             }
             Act::ChatModel(m) => {
                 self.st.chat.model = m;

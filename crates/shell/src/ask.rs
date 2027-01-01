@@ -160,12 +160,18 @@ const HOW: &str = "The user talks to you through a small chat panel on the deskt
     Put code in a fenced block with its language. When there is a command for the user to run, give each one a fenced block of its own tagged powershell, \
     on a single line and complete, without a prompt sign: the panel shows a button there that runs it in Windows PowerShell 5.1, in the folder you work in. For work in three steps or more keep a task list with TaskCreate and TaskUpdate, one task in progress at a time: the panel shows it.";
 
+/// Told with every question. A conversation that began somewhere else goes on in its old ways otherwise, and sends the user to another window.
+const HERE: &str = ". This is the chat panel of Smooth. Whenever the user should run a command, put it in a fenced powershell block of its own, on one line: \
+    the panel has a button on it that runs it right here, in a terminal below. Do not tell them to open PowerShell or to paste it";
+
 /// What to ask, and how.
 pub struct Job {
     pub text: String,
     /// What goes along with it.
     pub with: Vec<smooth_core::letter::Extra>,
     pub session: Option<String>,
+    /// Leave that one as it is, and go on with a copy.
+    pub copy: bool,
     pub folder: String,
     pub model: String,
     pub effort: String,
@@ -193,6 +199,9 @@ impl Job {
             if !value.is_empty() {
                 args.extend([name, value]);
             }
+        }
+        if self.copy && self.session.is_some() {
+            args.push("--fork-session");
         }
         args
     }
@@ -296,7 +305,7 @@ pub fn chat(job: &Job, more: &Receiver<String>, mut hear: impl FnMut(Said)) {
     }
     let home = home.to_string_lossy();
     let mut end = None;
-    let done = converse(&exe, &job.args(&home), &dir, CHAT, &format!("{}\n{}", chat::HELLO, chat::question(&job.text, &job.with, &now_text(util::local_now()))), more, |line| {
+    let done = converse(&exe, &job.args(&home), &dir, CHAT, &format!("{}\n{}", chat::HELLO, chat::question(&job.text, &job.with, &(now_text(util::local_now()) + HERE))), more, |line| {
         for said in chat::hear(line) {
             match said {
                 Said::End(e) => {
@@ -447,7 +456,7 @@ mod tests {
     }
     #[test]
     fn the_file_with_the_settings_of_the_user_is_never_read() {
-        let mut j = Job { text: "x".into(), with: vec![], session: None, folder: String::new(), model: String::new(), effort: String::new(), mode: String::new() };
+        let mut j = Job { text: "x".into(), with: vec![], session: None, copy: false, folder: String::new(), model: String::new(), effort: String::new(), mode: String::new() };
         let sources = |j: &Job| {
             let a = j.args(r"C:\Users\Me");
             a[a.iter().position(|x| *x == "--setting-sources").unwrap() + 1].to_string()
@@ -460,6 +469,9 @@ mod tests {
         assert!(!j.args("").contains(&"--resume") && !j.args("").contains(&"--model"));
         (j.session, j.model) = (Some("s".into()), "opus".into());
         assert!(j.args("").ends_with(&["--model", "opus", "--resume", "s"]));
+        // The conversation of somebody else is not written to.
+        j.copy = true;
+        assert!(j.args("").ends_with(&["--resume", "s", "--fork-session"]));
     }
     /// A program that does this, in a folder of its own.
     fn fake(name: &str, script: &str) -> (PathBuf, PathBuf) {

@@ -68,6 +68,13 @@ pub fn floats(st: &State, w: &What) -> bool {
     panel_owner(w).is_some() && (st.cfg.bar.floats() || *w == What::Start && st.cfg.search.start_at != StartAt::Pill)
 }
 
+/// The screen where a panel decides whether the pill is in the corner, and what it decides. The chat stays where the pill was.
+/// All else that grows out of the pill does so in its usual place, unless a pointer that rests on the pill holds it open.
+pub fn holds(st: &State, p: &Panel, soft: bool) -> Option<(isize, bool)> {
+    let chat = p.what == What::Chat;
+    (chat || p.what != What::Terminal && grows_from(st, &p.what) == Some(Island::Pill)).then(|| (p.monitor, (chat || soft) && st.cornered(p.monitor)))
+}
+
 /// The island that normally expands, even when the panel is set to float.
 pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
@@ -1621,6 +1628,26 @@ mod tests {
             st.cfg.bar.edge = edge;
             assert_eq!([What::Home, What::Quick(Quick::Main), What::Widget(Island::Cpu)].map(|w| grows_from(&st, &w)), [None; 3]);
         }
+    }
+    #[test]
+    fn only_the_chat_opens_in_the_corner() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.chat.ask("x");
+        st.corner = true;
+        assert!(st.cornered(0));
+        let on = |what| Panel { what, monitor: 0, from: Rect::default() };
+        assert_eq!(holds(&st, &on(What::Chat), false), Some((0, true)));
+        for what in [What::Start, What::Home, What::Player, What::Clips] {
+            assert_eq!(holds(&st, &on(what), false), Some((0, false)));
+        }
+        // It must not run away from the pointer that has opened it.
+        assert_eq!(holds(&st, &on(What::Home), true), Some((0, true)));
+        for what in [What::Terminal, What::Quick(Quick::Main)] {
+            assert_eq!(holds(&st, &on(what), false), None);
+        }
+        st.chat_at = holds(&st, &on(What::Start), false);
+        assert!(!st.cornered(0) && st.cornered(1));
     }
     #[test]
     fn a_pill_never_lies_on_what_is_open_beside_an_upright_bar() {

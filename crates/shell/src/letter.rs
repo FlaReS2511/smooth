@@ -52,6 +52,9 @@ pub struct Letter {
     late: bool,
     /// The list of the earlier conversations is open.
     pub past: bool,
+    /// What Claude Code has kept for the folder `of`. It is looked for when the list is seen.
+    pub sessions: Vec<smooth_core::session::Session>,
+    pub of: String,
     /// When the chat was closed by a click somewhere else.
     pub left: Option<Instant>,
 }
@@ -187,6 +190,9 @@ impl App {
 
     pub fn show_past(&mut self, on: bool) {
         self.st.letter.past = on && !self.st.chat.busy;
+        if self.st.letter.past {
+            self.look_for_sessions();
+        }
         self.show_focus(None);
         self.set_field((!self.st.letter.past).then_some(Field::Chat));
         self.dirty |= topic::VIEW;

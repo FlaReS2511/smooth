@@ -11,6 +11,8 @@ pub const WAITS: usize = 5;
 const HERE: usize = 20;
 const PAST: usize = 60;
 const BYTES: usize = 2 << 20;
+/// So many that were deleted are remembered.
+const GONE: usize = 200;
 
 /// A picture as Claude takes it.
 #[derive(Clone, PartialEq, Eq)]
@@ -177,7 +179,8 @@ impl Chat {
 
     /// Keep a conversation that is no longer the one of its folder. The oldest ones make room.
     pub(crate) fn leave(&mut self, folder: String, mut talk: Talk) {
-        if talk.turns.is_empty() && talk.waiting.is_empty() {
+        // One that was only looked at is still where it came from.
+        if (talk.turns.is_empty() || talk.copy) && talk.waiting.is_empty() {
             return;
         }
         talk.waiting.iter_mut().for_each(|w| w.held = true);
@@ -204,6 +207,13 @@ impl Chat {
         }
         let Some(i) = self.past.iter().position(|p| p.id == id && p.folder == self.folder) else { return false };
         let there = self.past.remove(i).talk;
+        self.enter(there)
+    }
+    /// Go on with a conversation in this folder, and keep the one before. `false` while an answer is on its way.
+    pub fn enter(&mut self, there: Talk) -> bool {
+        if self.busy {
+            return false;
+        }
         let used = self.now.used;
         let was = std::mem::replace(&mut self.now, Talk { used, ..there });
         self.leave(self.folder.clone(), was);
@@ -213,7 +223,10 @@ impl Chat {
         true
     }
     pub fn forget(&mut self, id: u64) {
-        self.past.retain(|p| p.id != id);
+        let Some(i) = self.past.iter().position(|p| p.id == id) else { return };
+        // Claude Code still has it, but nobody wants to see it again.
+        self.gone.extend(self.past.remove(i).talk.session);
+        self.gone.drain(..self.gone.len().saturating_sub(GONE));
     }
 }
 

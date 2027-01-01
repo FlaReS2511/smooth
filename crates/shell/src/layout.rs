@@ -301,7 +301,7 @@ mod tests {
         let at = |v: &[(Island, Rect)], i| v.iter().find(|p| p.0 == i).unwrap().1;
         let before = islands(&st, &sh, &mut ctx, None);
         assert!((at(&before, Island::Pill).cx() - 960.0).abs() < 400.0);
-        st.corner = true;
+        (st.corner, st.desk) = (true, true);
         let now = islands(&st, &sh, &mut ctx, None);
         let pill = at(&now, Island::Pill);
         assert_eq!(pill.right(), 1920.0 - st.cfg.bar.distance);
@@ -315,6 +315,12 @@ mod tests {
         assert_eq!(at(&islands(&st, &sh, &mut ctx, None), Island::Pill), at(&before, Island::Pill));
         ctx.monitor += 1;
         assert_eq!(at(&islands(&st, &sh, &mut ctx, None), Island::Pill), pill);
+        // Without the terminal it is only there to say that something goes on. What else there is to tell is told in its place.
+        st.desk = false;
+        st.chat.ask("x");
+        assert_eq!(at(&islands(&st, &sh, &mut ctx, None), Island::Pill).right(), pill.right());
+        st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert!((at(&islands(&st, &sh, &mut ctx, None), Island::Pill).cx() - 960.0).abs() < 400.0);
     }
     #[test]
     fn the_pill_can_rest_in_other_ways() {

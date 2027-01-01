@@ -119,6 +119,9 @@ pub enum Msg {
     /// From the shell with that number.
     Term(u32, crate::term::News),
     ChatModels(Vec<smooth_core::chat::Model>, Vec<smooth_core::chat::Command>),
+    /// The conversations Claude Code has kept for a folder, and one of them.
+    Sessions(String, Vec<smooth_core::session::Session>),
+    Session(String, u32, Option<Box<(String, smooth_core::chat::Talk)>>),
     Near(crate::near::News),
     /// What Claude says to the question with that number.
     Chat(u32, smooth_core::chat::Said),

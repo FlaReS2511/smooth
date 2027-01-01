@@ -38,6 +38,9 @@ pub struct Talk {
     pub turns: Vec<Turn>,
     /// What Claude Code calls it, to go on with it.
     pub session: Option<String>,
+    /// That one is somebody else's: it goes on under another name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub copy: bool,
     /// Counts up, so that the folders used last are known.
     pub used: u64,
     /// What it has written down to do.
@@ -116,6 +119,8 @@ pub struct Chat {
     /// The conversations that were left for new ones, the last one at the end.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub past: Vec<Past>,
+    /// The names Claude Code has for those that were deleted.
+    pub gone: Vec<String>,
     /// An answer is on its way.
     #[serde(skip)]
     pub busy: bool,
@@ -126,13 +131,13 @@ pub struct Chat {
     pub asks: Vec<Ask>,
     /// Which model has answered last.
     #[serde(skip)]
-    by: String,
+    pub(crate) by: String,
     /// Which question is being answered. News about an older one comes too late.
     #[serde(skip)]
     pub run: u32,
     /// The steps that write a file, until it is known what they have changed.
     #[serde(skip)]
-    writes: Vec<(String, usize)>,
+    pub(crate) writes: Vec<(String, usize)>,
     /// Somebody has opened or closed something. The list stays where it is until there is more to read.
     #[serde(skip)]
     pub still: bool,
@@ -298,7 +303,9 @@ fn done(v: &Value) -> Option<Said> {
 }
 
 pub fn hear(line: &str) -> Vec<Said> {
-    let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    serde_json::from_str(line).map_or(vec![], |v| seen(&v))
+}
+pub(crate) fn seen(v: &Value) -> Vec<Said> {
     let text = |p: &str| v.pointer(p).and_then(Value::as_str);
     // What helpers do is their own business, but for what they need a permission for.
     let helper = text("/parent_tool_use_id").is_some();
@@ -312,7 +319,7 @@ pub fn hear(line: &str) -> Vec<Said> {
             let steps = all.iter().filter(|b| b["type"] == "tool_use").flat_map(called);
             return tokens(&v["message"]).into_iter().chain(steps).collect();
         }
-        "user" if !helper => done(&v),
+        "user" if !helper => done(v),
         "control_request" if text("/request/subtype") == Some("can_use_tool") => {
             let (tool, input) = (text("/request/tool_name").unwrap_or_default(), v["request"]["input"].clone());
             let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
@@ -402,6 +409,7 @@ impl Chat {
         match said {
             Said::Session(id) => {
                 self.now.session = Some(id);
+                self.now.copy = false;
                 return false;
             }
             Said::Models(m) => self.models = m,

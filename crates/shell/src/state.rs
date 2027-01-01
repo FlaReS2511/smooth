@@ -417,6 +417,8 @@ pub enum Act {
     Release(u64),
     /// Show the earlier conversations, or no longer.
     Past(bool),
+    /// Go on with one that Claude Code has kept.
+    ChatSession(String),
     /// Go back to one of them, or delete it.
     Back(u64),
     Forgotten(u64),
@@ -757,9 +759,11 @@ pub struct State {
     pub told_until: Option<Instant>,
     /// The screen where a panel is open in the place an upright pill would lie down in.
     pub no_place: Cell<Option<isize>>,
-    /// The pill waits in the corner, as Claude works and nobody looks.
+    /// The pill waits in the corner, as Claude works and nobody looks. News are shown where they always are.
     pub corner: bool,
-    /// The screen the chat is open on, and whether the pill was in the corner there. It stays where it was, below the panel.
+    /// The terminal is open there, and needs the room.
+    pub desk: bool,
+    /// The screen where a panel of the pill is open, and whether the pill is in the corner there meanwhile, see `overlay::holds`.
     pub chat_at: Option<(isize, bool)>,
     /// The words of the song that plays. None of them can be known, too; `None` means nobody has said yet.
     pub lyrics: Option<Arc<[Line]>>,
@@ -976,6 +980,7 @@ impl State {
             told_until: None,
             no_place: Cell::new(None),
             corner: false,
+            desk: false,
             chat_at: None,
             lyrics: None,
             light: None,
@@ -1412,7 +1417,7 @@ impl State {
     }
     /// Whether the pill of this screen waits in the corner.
     pub fn cornered(&self, monitor: isize) -> bool {
-        self.chat_at.filter(|c| c.0 == monitor).map_or(self.corner, |c| c.1)
+        self.chat_at.filter(|c| c.0 == monitor).map_or(self.desk || self.corner && self.pill(monitor) == Pill::Chat, |c| c.1)
     }
     /// There is a shell in the chat.
     pub fn docked(&self) -> bool {

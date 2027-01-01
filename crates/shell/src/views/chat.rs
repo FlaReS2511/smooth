@@ -42,7 +42,7 @@ pub struct Seen {
     pub open: usize,
 }
 pub fn seen(st: &State) -> Seen {
-    if st.letter.past {
+    if letter::lists(st) {
         return Seen { turns: 0, bytes: 0, asks: 0, ticks: usize::MAX, changes: 0, open: 0 };
     }
     let turns = &st.chat.now.turns;
@@ -92,7 +92,7 @@ fn panel(ui: &mut Ui) -> Option<Rect> {
         ui.icon_button(top.cut_right(32.0), g::ADD, "New chat", Act::ChatNew);
         top.cut_right(4.0);
     }
-    if !chat.busy && chat.earlier().next().is_some() {
+    if !chat.busy {
         ui.icon_button(top.cut_right(32.0), g::HISTORY, letter::EARLIER, Act::Past(true));
         top.cut_right(4.0);
     }
@@ -132,6 +132,10 @@ fn panel(ui: &mut Ui) -> Option<Rect> {
     if st.docked() {
         shell(ui, a.cut_bottom(DOCK));
         a.cut_bottom(GAP);
+    }
+    if letter::lists(st) {
+        letter::before(ui, a);
+        return field;
     }
     if chat.now.turns.is_empty() {
         ui.empty(a, g::EDIT, "What shall we do?", "Claude works in the folder below, and asks before it changes anything");
@@ -259,7 +263,7 @@ fn allow(ui: &mut Ui, mut line: Rect, ask: &Ask) {
 }
 
 pub fn body(ui: &mut Ui) {
-    if ui.st.letter.past {
+    if letter::lists(ui.st) {
         return letter::past_body(ui);
     }
     let area = ui.p.area();

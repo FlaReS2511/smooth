@@ -16,6 +16,7 @@ mod overlay;
 mod pick;
 mod render;
 mod search;
+mod sessions;
 mod start;
 mod state;
 mod surface;
