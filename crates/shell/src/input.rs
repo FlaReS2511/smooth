@@ -7,12 +7,15 @@ use crate::layout::GAP;
 use crate::letter::Source;
 use crate::overlay::{in_the_middle, Cargo, Panel, Side, Slot};
 use crate::state::*;
+use crate::surface::Turned;
 use crate::surface::{DragIcon, Place, Poke, Pull};
 use crate::ui::{g, Role};
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev, Touch};
+use smooth_compose::painter::Sheet;
 use smooth_compose::reading::starts_rtl;
+use smooth_core::chat::By;
 use smooth_core::config::{Bar, General, Island, Scrolling, TrayDrop, Wheel};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::finger::{self, Finger, Lift, Step, Under};
@@ -280,7 +283,7 @@ impl App {
             }
             Grab::Text(f, slot) => {
                 let (f, slot) = (*f, *slot);
-                self.place_caret(n, slot, f, x, true);
+                self.place_caret(n, slot, f, (x, y), true);
             }
             Grab::Cells(slot) => {
                 let slot = *slot;
@@ -627,7 +630,7 @@ impl App {
         // An open panel says more than the bubble of an island, which would lie on top of it. One that has grown out of its
         // island is in the place of that, and what is in it still has something to say.
         let own = self.panel().and_then(|w| crate::overlay::grows_from(&self.st, w));
-        if matches!(slot, Slot::Bar(i) if own != Some(i)) && !self.soft && self.shown.panel.is_some() {
+        if matches!(slot, Slot::Bar(i) if own != Some(i)) && !self.soft && !self.pinned() && self.shown.panel.is_some() {
             return;
         }
         if let Some(t) = s.tip.filter(|t| !t.is_empty()) {
@@ -692,7 +695,7 @@ impl App {
             if self.screens[n].on_band(&self.st, x, y) {
                 if button == Button::Right {
                     self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
-                } else if !self.panel().is_some_and(in_the_middle) {
+                } else if !self.pinned() && !self.panel().is_some_and(in_the_middle) {
                     self.close(true);
                 }
             }
@@ -720,6 +723,13 @@ impl App {
                     _ => {}
                 }
                 return;
+            }
+        }
+        // Wherever it is clicked, a pinned chat has the keyboard again.
+        if self.screens[n].surface(slot).is_some_and(|s| s.what == What::Chat) && self.pinned() && !self.st.docked() && wins::foreground() != h {
+            self.keep_open(h);
+            if self.st.field.is_none() && !self.st.letter.past {
+                self.set_field(Some(Field::Chat));
             }
         }
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
@@ -770,7 +780,7 @@ impl App {
             }
             (Act::Field(f), Button::Left) => {
                 self.set_field(Some(*f));
-                self.place_caret(n, slot, *f, x, win::held(VK_SHIFT));
+                self.place_caret(n, slot, *f, (x, y), win::held(VK_SHIFT));
                 Grab::Text(*f, slot)
             }
             _ => {
@@ -1127,7 +1137,10 @@ impl App {
         self.rests();
     }
     /// A list was moved, and nothing else has changed.
-    fn rests(&mut self) {
+    pub fn rests(&mut self) {
+        if self.look_away() {
+            self.dirty |= topic::VIEW;
+        }
         if crate::uia::listening() {
             self.later(Tick::Rested, 100);
         }
@@ -1313,7 +1326,12 @@ impl App {
     }
     /// Whether what is typed goes to the shell.
     fn at_the_shell(&self) -> bool {
-        self.shown.menu.is_none() && self.st.field.is_none() && self.st.term.is_some() && !(self.st.letter.past && self.panel() == Some(&What::Chat)) && self.panel().is_some_and(|w| self.has_shell(w))
+        self.shown.menu.is_none()
+            && self.st.field.is_none()
+            && self.st.term.is_some()
+            && !(self.st.folded && self.panel() == Some(&What::Chat))
+            && !(self.st.letter.past && self.panel() == Some(&What::Chat))
+            && self.panel().is_some_and(|w| self.has_shell(w))
     }
     fn shell_copy(&mut self) -> bool {
         let chosen = self.st.term.as_ref().and_then(|t| t.take_chosen());
@@ -1364,7 +1382,7 @@ impl App {
             What::Start if self.st.start_folder.is_some() => None,
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
-            What::Chat if self.st.letter.past => None,
+            What::Chat if self.st.letter.past || self.st.may() => None,
             What::Chat => Some(Field::Chat),
             What::Settings(_) => Some(Field::Find),
             _ => None,
@@ -1400,14 +1418,22 @@ impl App {
         }
         self.dirty |= topic::EDIT;
     }
-    fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, select: bool) {
+    fn place_caret(&mut self, n: usize, slot: Slot, f: Field, (x, y): (f32, f32), select: bool) {
         if self.composing() {
             self.cancel_ime();
         }
-        let Some((r, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.offset(s.rect.x, 0.0), q))) else { return };
+        let Some((r, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.offset(s.rect.x, s.rect.y), q))) else { return };
         let sh = self.gfx.shared.clone();
         let masked = self.st.masked(f);
+        let mirrored = self.st.rtl;
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
+        if f == Field::Chat {
+            if let Some(s) = sh.sheet(&t.text, size, r.w, mirrored) {
+                t.place(s.char(x - r.x, y - r.y), select);
+            }
+            self.dirty |= topic::EDIT;
+            return;
+        }
         let shown = if masked { "•".repeat(t.len()) } else { t.text.clone() };
         let rtl = starts_rtl(&shown);
         // The text ends at the right edge in a mirrored layout, whichever way it is read itself.
@@ -1420,11 +1446,41 @@ impl App {
         let text = self.st.drafts.get(&f).map_or("", |t| &t.text);
         !self.st.masked(f) && if text.is_empty() { self.st.rtl } else { starts_rtl(text) }
     }
+    /// The text in a field, to be changed.
+    fn draft(&mut self, f: Field) -> &mut TextBox {
+        let t = self.st.drafts.entry(f).or_default();
+        t.many = f == Field::Chat;
+        t
+    }
+    /// One line up or down in the field of the chat. In an empty one up brings the last question back. `false`: it means nothing there.
+    fn line_key(&mut self, up: bool, select: bool) -> bool {
+        if self.st.may() {
+            return true;
+        }
+        if self.st.draft(Field::Chat).is_empty() {
+            let Some(last) = self.st.chat.now.turns.iter().rev().find(|t| t.by == By::User && !t.text.is_empty()).filter(|_| up).map(|t| t.text.clone()) else { return false };
+            self.draft(Field::Chat).set(&last);
+            self.dirty |= topic::EDIT;
+            self.edited(Field::Chat);
+            return true;
+        }
+        let Some((r, size)) = self.front().and_then(|(n, slot)| self.screens[n].surface(slot)?.page.edit(Field::Chat)) else { return true };
+        let (sh, rtl) = (self.gfx.shared.clone(), self.st.rtl);
+        let t = self.draft(Field::Chat);
+        if let Some(s) = sh.sheet(&t.text, size, r.w, rtl) {
+            t.place(next_line(&s, t.caret, up), select);
+        }
+        self.dirty |= topic::EDIT;
+        true
+    }
     /// Typing into a field; `true` when it changed the text.
     fn edit_key(&mut self, f: Field, k: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+        if f == Field::Chat && self.st.may() {
+            return false;
+        }
         let host = self.link_host();
         let k = if self.reads_left(f) { turned(k) } else { k };
-        let t = self.st.drafts.entry(f).or_default();
+        let t = self.draft(f);
         let before = t.text.clone();
         match k {
             VK_LEFT => t.go(if ctrl { Move::WordLeft } else { Move::Left }, shift),
@@ -1446,7 +1502,12 @@ impl App {
             }
             VK_V if ctrl => {
                 if let Some(s) = clipboard::read_text(host) {
-                    t.insert(&s);
+                    let room = t.most().saturating_sub(t.len());
+                    if f == Field::Chat && smooth_core::letter::too_much(&s, room) {
+                        self.attach_words(&s);
+                        return false;
+                    }
+                    t.insert(s.trim_end_matches(['\r', '\n']));
                 } else if f == Field::Chat && clipboard::has_things() {
                     self.attach(Source::Clipboard);
                     return false;
@@ -1476,16 +1537,16 @@ impl App {
         if self.st.field.is_none() {
             self.set_field(self.home_field());
         }
-        let Some(f) = self.st.field else { return };
+        let Some(f) = self.st.field.filter(|f| *f != Field::Chat || !self.st.may()) else { return };
         self.show_focus(None);
         match ime {
             win::Ime::Preedit(s, cursor) => {
-                self.st.drafts.entry(f).or_default().set_preedit(&s, cursor);
+                self.draft(f).set_preedit(&s, cursor);
                 self.dirty |= topic::EDIT;
             }
             win::Ime::Commit(s) => {
                 let changed = !s.is_empty();
-                self.st.drafts.entry(f).or_default().commit_preedit(&s);
+                self.draft(f).commit_preedit(&s);
                 self.dirty |= topic::EDIT;
                 if changed {
                     self.edited(f);
@@ -1525,8 +1586,11 @@ impl App {
             self.set_field(self.home_field());
         }
         let Some(f) = self.st.field else { return };
+        if f == Field::Chat && (self.st.may() || self.pick_key(c)) {
+            return;
+        }
         self.show_focus(None);
-        self.st.drafts.entry(f).or_default().insert(c.encode_utf8(&mut [0; 4]));
+        self.draft(f).insert(c.encode_utf8(&mut [0; 4]));
         self.dirty |= topic::EDIT;
         self.edited(f);
     }
@@ -1609,6 +1673,14 @@ impl App {
                 return;
             }
             _ if self.clips_key(k, ctrl) => return,
+            VK_PRIOR | VK_NEXT if self.panel() == Some(&What::Chat) && !menu => return self.chat_turn(Turned::Pages(if k == VK_PRIOR { -1.0 } else { 1.0 })),
+            VK_HOME | VK_END if ctrl && self.panel() == Some(&What::Chat) && !menu => return self.chat_turn(if k == VK_HOME { Turned::Start } else { Turned::End }),
+            VK_RETURN if shift && !ctrl && self.focus.is_none() && self.st.field == Some(Field::Chat) && !self.st.may() => {
+                self.draft(Field::Chat).insert("\n");
+                self.dirty |= topic::EDIT;
+                return self.edited(Field::Chat);
+            }
+            VK_UP | VK_DOWN if !menu && !ctrl && self.focus.is_none() && self.st.field == Some(Field::Chat) && self.line_key(k == VK_UP, shift) => return,
             VK_TAB => return self.step(if shift { -1 } else { 1 }),
             VK_LEFT | VK_RIGHT if searching && !menu && !ctrl && !shift && self.search_side(k) => return,
             // The letters stand in rows, other menus are read down.
@@ -1621,6 +1693,7 @@ impl App {
                 }
                 return;
             }
+            VK_RETURN if self.focus.is_none() && !menu && ctrl && self.allow_key() => return,
             VK_RETURN if self.focus.is_none() => {
                 if searching {
                     let hit = self.st.results.get(self.st.selected).cloned();
@@ -1915,7 +1988,7 @@ impl App {
                 Answer::Move => {
                     // The keyboard goes back to the same window as before.
                     let before = a.before;
-                    a.close(false);
+                    a.put_away(false);
                     a.before = before;
                     a.open(w, Some(here), None)
                 }
@@ -1943,6 +2016,7 @@ impl App {
                 }
             }
             Key::Search => toggle(self, What::Start, false),
+            Key::Chat => toggle(self, What::Chat, false),
             Key::Clips => toggle(self, What::Clips, false),
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
@@ -2546,6 +2620,17 @@ fn answer(open: Option<(&What, isize)>, key: &What, here: isize, any: bool) -> A
     }
 }
 
+/// The place one line above the caret, or below it. From the first line it is the beginning, from the last one the end.
+fn next_line(s: &Sheet, caret: usize, up: bool) -> usize {
+    let (x, y, h) = s.spot(caret);
+    match up {
+        true if y < h / 2.0 => 0,
+        true => s.char(x, y - h / 2.0),
+        false if y + h * 1.5 > s.high() => usize::MAX,
+        false => s.char(x, y + h * 1.5),
+    }
+}
+
 /// Whether a click is meant for the button that opened the panel, which may have grown over it: at once whatever is there now,
 /// later only where there is nothing to click.
 fn clicked_again(from: (i32, i32), at: (i32, i32), since: Duration, empty: bool) -> bool {
@@ -2567,6 +2652,34 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn up_and_down_between_lines() {
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let text = "một hai ba\n\nbốn năm sáu 👍 bảy\n";
+        let s = sh.sheet(text, 14.0, 400.0, false).unwrap();
+        let n = text.chars().count();
+        // Every place is found again where its caret stands.
+        for at in 0..=n {
+            let (x, y, h) = s.spot(at);
+            let found = s.char(x, y + h / 2.0);
+            assert!(s.spot(found) == (x, y, h), "{at}: {found}");
+        }
+        assert_eq!(next_line(&s, 3, true), 0);
+        assert_eq!(next_line(&s, 3, false), 11, "an empty line");
+        let third = next_line(&s, 11, false);
+        assert_eq!(third, 12);
+        assert_eq!(next_line(&s, third, true), 11);
+        assert_eq!(next_line(&s, n - 2, false), n, "the line after the last break");
+        assert_eq!(next_line(&s, n, false), usize::MAX);
+        // Far to the right of a line is its end, also where it was broken.
+        assert_eq!(s.char(390.0, 5.0), 10);
+        let long = "chữ ".repeat(40);
+        let s = sh.sheet(&long, 14.0, 200.0, false).unwrap();
+        let end = s.char(199.0, 5.0);
+        assert!(end > 3 && s.spot(end).1 == 0.0);
+        assert!(s.high() > s.spot(0).2 * 3.5 && !s.pieces((0, 30)).is_empty());
+        assert!(s.pieces((0, 30)).iter().all(|r| r.right() <= 201.0));
+    }
     #[test]
     fn a_whole_window_shows_after_a_rest_and_changes_at_once() {
         assert_eq!(peek_change(None, Some(1), true), Peek::Wait);

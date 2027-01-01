@@ -410,6 +410,14 @@ pub enum Act {
     /// Enough of this answer.
     ChatStop,
     ChatNew,
+    /// Keep the chat open next to other windows, or no longer.
+    ChatPin,
+    /// More room for it, or less.
+    ChatLarge,
+    /// Down to what was said last.
+    ChatLatest,
+    /// Ask once more what went wrong.
+    ChatAgain,
     /// Leave that out of the question.
     Unattach(u64),
     /// Never ask what waits for its turn, or ask it now or next.
@@ -424,6 +432,10 @@ pub enum Act {
     Forgotten(u64),
     /// End the shell, and what runs in it.
     TermEnd,
+    /// Leave only the line above the shell, or open it again.
+    TermFold,
+    /// What the last command has written goes along with the next question.
+    TermShow,
     /// Run that line in the shell, where one can see it.
     Run(String),
     /// Work in this folder. `None`: choose one first.
@@ -647,6 +659,13 @@ impl TrayDrag {
     }
 }
 
+/// What ends something that still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sure {
+    Quit,
+    New,
+    Term,
+}
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -763,6 +782,8 @@ pub struct State {
     pub corner: bool,
     /// The terminal is open there, and needs the room.
     pub desk: bool,
+    /// This would end something that still runs, and was asked for once. It has to be asked for again.
+    pub sure: Option<Sure>,
     /// The screen where a panel of the pill is open, and whether the pill is in the corner there meanwhile, see `overlay::holds`.
     pub chat_at: Option<(isize, bool)>,
     /// The words of the song that plays. None of them can be known, too; `None` means nobody has said yet.
@@ -811,6 +832,8 @@ pub struct State {
     pub term: Option<crate::term::Terminal>,
     /// It is shown in the chat.
     pub dock: bool,
+    /// Only the line above it is there.
+    pub folded: bool,
     pub field: Option<Field>,
     pub results: Vec<Hit>,
     pub start_folder: Option<u32>,
@@ -981,6 +1004,7 @@ impl State {
             no_place: Cell::new(None),
             corner: false,
             desk: false,
+            sure: None,
             chat_at: None,
             lyrics: None,
             light: None,
@@ -1016,6 +1040,7 @@ impl State {
             near: Default::default(),
             term: None,
             dock: false,
+            folded: false,
             field: None,
             results: vec![],
             start_folder: None,
@@ -1419,9 +1444,17 @@ impl State {
     pub fn cornered(&self, monitor: isize) -> bool {
         self.chat_at.filter(|c| c.0 == monitor).map_or(self.desk || self.corner && self.pill(monitor) == Pill::Chat, |c| c.1)
     }
+    /// Something would be lost if Smooth ended now.
+    pub fn at_work(&self) -> bool {
+        self.chat.busy || self.running().is_some()
+    }
     /// There is a shell in the chat.
     pub fn docked(&self) -> bool {
         self.dock && self.term.is_some()
+    }
+    /// There, and its letters can be seen.
+    pub fn docked_open(&self) -> bool {
+        self.docked() && !self.folded
     }
     /// The command that runs in the shell.
     pub fn running(&self) -> Option<&str> {

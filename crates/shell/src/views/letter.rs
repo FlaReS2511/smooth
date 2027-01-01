@@ -3,7 +3,7 @@ use crate::letter::Carry;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::i18n::plural;
-use smooth_core::letter::{Extra, Past, Waiting};
+use smooth_core::letter::{is_pasted, is_words, Extra, Past, Waiting};
 use smooth_core::session::Session;
 use smooth_core::{rect, Rect};
 
@@ -17,7 +17,7 @@ const BELOW: f32 = 4.0;
 pub const EARLIER: &str = "Earlier chats";
 
 fn per(st: &State) -> usize {
-    if st.docked() {
+    if st.docked() || st.chat.large {
         4
     } else {
         3
@@ -50,7 +50,7 @@ pub fn above(ui: &mut Ui, a: &mut Rect) {
 }
 fn glyph(e: &Extra) -> char {
     match e {
-        Extra::File(_) => g::FILE,
+        Extra::File(_) | Extra::Words { .. } => g::FILE,
         Extra::Picture { .. } => g::PICTURE,
     }
 }
@@ -67,7 +67,13 @@ fn chip(ui: &mut Ui, r: Rect, carry: &Carry) {
     a.cut_left(6.0);
     let x = a.cut_right(24.0);
     let name = carry.what.as_ref().map_or("…", Extra::name);
-    ui.text(name, a, 12.0, 400, c.text);
+    // What it is can be seen, how much it is has to fit.
+    let short = if is_pasted(name) { name.split_once(", ").map_or(name, |n| n.1) } else { name };
+    ui.text(short, a, 12.0, 400, c.text);
+    if let Some(Extra::Words { text, .. }) = &carry.what {
+        let s = ui.spot(r, name, 11.0, Act::None);
+        (s.glow, s.tip) = (None, Some(text.trim_start().chars().take(240).collect()));
+    }
     ui.icon_button(x.center(24.0, 24.0), g::CLOSE, &format!("Leave out {name}"), Act::Unattach(carry.id));
 }
 /// One line of a question that has not been asked yet.
@@ -100,7 +106,7 @@ pub fn names(ui: &Ui, with: &[String], mut r: Rect) {
     r.cut_top(BELOW);
     for name in with {
         let mut a = r.cut_top(NAME);
-        ui.p.icon(if smooth_core::stash::is_picture(name) || !name.contains('.') { g::PICTURE } else { g::FILE }, a.cut_left(14.0), 12.0, ui.c.dim);
+        ui.p.icon(if smooth_core::stash::is_picture(name) && !is_words(name) || !name.contains('.') && !is_words(name) { g::PICTURE } else { g::FILE }, a.cut_left(14.0), 12.0, ui.c.dim);
         a.cut_left(6.0);
         ui.text(name, a, 12.0, 400, ui.c.dim);
     }
@@ -152,6 +158,13 @@ pub fn past_body(ui: &mut Ui) {
         let mut r = a.cut_top(ROW);
         let hit = rect(r.x, r.y + 1.0, r.w, r.h - 2.0);
         let (title, act) = match &row {
+            Row::Own(p) if st.letter.dropped.contains(&p.id) => {
+                let x = r.cut_right(76.0);
+                ui.button(rect(x.x, r.cy() - 14.0, 70.0, 28.0), None, "Undo", Kind::Normal, Act::Forgotten(p.id)).label = format!("Undo: delete {}", p.title());
+                r.cut_left(10.0);
+                ui.text(&format!("Deleted: {}", p.title()), rect(r.x, r.cy() - 10.0, r.w - 6.0, 20.0), 13.0, 400, c.faint);
+                continue;
+            }
             Row::Own(p) => (p.title(), Act::Back(p.id)),
             Row::Kept(s) => (s.title.as_str(), Act::ChatSession(s.id.clone())),
         };
@@ -225,6 +238,10 @@ mod tests {
         let (a, whole) = out.body.unwrap();
         let list = easel.draw(&st, ctx, (a.w, whole), chat::body).spots;
         assert!(has(&list, |a| matches!(a, Act::Back(1))) && has(&list, |a| matches!(a, Act::Forgotten(1))));
+        // One that was taken off the list can be brought back, but not be opened.
+        st.letter.dropped.push(1);
+        let list = easel.draw(&st, ctx, (a.w, whole), chat::body).spots;
+        assert!(!has(&list, |a| matches!(a, Act::Back(1))) && list.iter().any(|s| matches!(s.act, Act::Forgotten(1)) && s.label.starts_with("Undo")));
         st.letter.past = false;
         st.chat.ask("Two");
         assert!(!opens(&st), "nothing changes under it");

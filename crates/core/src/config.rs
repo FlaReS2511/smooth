@@ -420,6 +420,8 @@ pub struct General {
     pub clips_key: bool,
     /// Win+S opens our search, not that of Windows.
     pub search_key: bool,
+    /// Win+C opens the chat with Claude, not Copilot.
+    pub chat_key: bool,
     pub clock: Clock,
     pub week: Week,
     /// What months, days and years are counted by.
@@ -1107,6 +1109,7 @@ impl Default for General {
             media_keys: true,
             clips_key: true,
             search_key: true,
+            chat_key: true,
             clock: Clock::Auto,
             week: Week::Auto,
             calendar: Calendar::Gregorian,

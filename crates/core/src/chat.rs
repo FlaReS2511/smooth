@@ -110,6 +110,12 @@ pub struct Chat {
     pub model: String,
     pub effort: String,
     pub mode: String,
+    /// The panel stays open next to other windows.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// It has more room for code.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub large: bool,
     /// What Claude Code has told about them.
     pub models: Vec<Model>,
     pub commands: Vec<Command>,
@@ -370,6 +376,13 @@ impl Ask {
         json!({ "type": "control_response", "response": { "subtype": "success", "request_id": self.id, "response": answer } }).to_string()
     }
     /// The question to answer now.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// How many of its questions have an answer.
+    pub fn picked(&self) -> usize {
+        self.picked.len()
+    }
     pub fn question(&self) -> Option<&Question> {
         self.questions.get(self.picked.len())
     }
@@ -488,6 +501,16 @@ impl Chat {
             }
             _ => a.reply(json!({ "behavior": "allow", "updatedInput": a.input })),
         })
+    }
+    /// Take back a question that went wrong before anything came of it, to ask it once more.
+    pub fn unask(&mut self, text: &str) {
+        let turns = &mut self.now.turns;
+        if !self.busy && turns.last().is_some_and(|t| t.by == By::Trouble) {
+            turns.pop();
+            if turns.last().is_some_and(|t| t.by == By::User && t.text == text.trim()) {
+                turns.pop();
+            }
+        }
     }
     /// An answer to the question it has asked. `None` while there is another one.
     pub fn pick(&mut self, answer: &str) -> Option<String> {

@@ -22,6 +22,8 @@ pub enum Key {
     Notifications,
     Tray,
     Search,
+    /// Win+C: the chat with Claude.
+    Chat,
     /// Win+V: what was copied.
     Clips,
     /// Ctrl+Win+V: the volume of each app, and where the sound goes.
@@ -57,6 +59,7 @@ pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 pub static SEARCH: AtomicBool = AtomicBool::new(false);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
+pub static CHAT: AtomicBool = AtomicBool::new(false);
 /// Whether anybody wants to know of `Key::Language`: 1 for another language, 2 also for another way to write the same one.
 pub static LANGUAGE: AtomicU8 = AtomicU8::new(0);
 /// Whether anybody wants to know of `Key::Lock`.
@@ -146,6 +149,7 @@ struct On {
     clips: bool,
     search: bool,
     notes: bool,
+    chat: bool,
     switching: bool,
     /// This is the key above Tab, and Alt with it is ours. What it types depends on the keyboard.
     above_tab: bool,
@@ -351,6 +355,7 @@ impl Machine {
                     0x42 if !self.shift => Some(Key::Tray),
                     0x58 if !self.shift => Some(Key::System),
                     0x4E if on.notes && !self.shift => Some(Key::Notifications),
+                    0x43 if on.chat && !self.shift => Some(Key::Chat),
                     // Win+Shift+S is a screenshot and stays with Windows.
                     0x53 | 0x51 if on.search && !self.shift => Some(Key::Search),
                     _ => None,
@@ -517,6 +522,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     clips: CLIPS.load(Relaxed),
                     search: SEARCH.load(Relaxed),
                     notes: NOTES.load(Relaxed),
+                    chat: CHAT.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                     // By its place on the keyboard.
                     above_tab: k.scanCode == 0x29 && !k.flags.contains(LLKHF_EXTENDED) && SAME_APP.load(Relaxed),
@@ -625,8 +631,21 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On =
-        On { win_only: false, win: true, their_start: false, alt_tab: true, volume: true, clips: true, search: true, notes: true, switching: false, above_tab: false, deaf: false, locked: false };
+    const ALL: On = On {
+        win_only: false,
+        win: true,
+        their_start: false,
+        alt_tab: true,
+        volume: true,
+        clips: true,
+        search: true,
+        notes: true,
+        chat: true,
+        switching: false,
+        above_tab: false,
+        deaf: false,
+        locked: false,
+    };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on, 0, false)).collect()
     }
@@ -791,6 +810,25 @@ mod tests {
         assert!(v.iter().all(|v| *v == Verdict::default()), "Win+S is that of Windows");
         let v = run(&mut Machine::default(), &On { notes: false, ..ALL }, &[(LWIN, true), (0x4E, true), (0x4E, false), (LWIN, false)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
+    }
+    #[test]
+    fn win_c_opens_the_chat() {
+        const C: u16 = 0x43;
+        let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (C, true), (C, true), (C, false), (LWIN, false)]);
+        assert_eq!(v[1], Verdict { swallow: true, mask: true, key: Some(Key::Chat) });
+        assert!(v[2].swallow && v[3].swallow && v[2..].iter().all(|v| v.key.is_none()), "once, however long it is held");
+        assert_eq!(v[4], Verdict { swallow: false, mask: true, key: None }, "start must not open afterwards");
+        // Switched off, without the Windows key or in a game it stays with Windows.
+        for on in [On { chat: false, ..ALL }, On { win: false, ..ALL }, On { win_only: true, win: false, chat: false, ..ALL }] {
+            let v = run(&mut Machine::default(), &on, &[(LWIN, true), (C, true), (C, false), (LWIN, false)]);
+            assert!(v.iter().all(|v| *v == Verdict::default()));
+        }
+        // Neither copying nor Win+Shift+C and Win+Ctrl+C, which belong to others.
+        for with in [&[VK_LCONTROL.0][..], &[LWIN, VK_LSHIFT.0], &[LWIN, VK_LCONTROL.0]] {
+            let mut m = Machine::default();
+            run(&mut m, &ALL, &with.iter().map(|k| (*k, true)).collect::<Vec<_>>());
+            assert_eq!(run(&mut m, &ALL, &[(C, true)])[0], Verdict::default(), "{with:?}");
+        }
     }
     #[test]
     fn what_was_copied() {

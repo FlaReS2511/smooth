@@ -44,6 +44,9 @@ pub fn how(ui: &Ui, h: How) -> (&'static str, Color) {
 /// The command, and how it is getting on.
 pub fn task(ui: &Ui, mut r: Rect) {
     let Some(t) = &ui.st.term else { return };
+    if ui.st.sure == Some(Sure::Term) {
+        return ui.text("Still running. Press × again to end it", r, 12.5, 600, ui.c.warn);
+    }
     if let Some(k) = &t.task {
         let (word, col) = how(ui, k.how);
         ui.p.circle(r.x + 4.0, r.cy(), 3.5, col);

@@ -39,12 +39,67 @@ pub enum Extra {
         #[serde(skip)]
         image: Option<Arc<Image>>,
     },
+    /// Text that was pasted, as it was.
+    Words { name: String, text: String },
+}
+const PASTED: &str = "Pasted text";
+const OUTPUT: &str = "Output of ";
+/// So many lines of the field are seen at once.
+pub const LINES: usize = 6;
+/// Of pasted text that is longer, in bytes, the middle is left out.
+const WORDS: usize = 200 << 10;
+/// Whether pasted text goes along on its own: the field shows a few lines, and has `room` for so many letters.
+pub fn too_much(text: &str, room: usize) -> bool {
+    let n = text.trim_end().chars().count();
+    n > room || n > 600 || text.trim_end().lines().count() > LINES
+}
+/// Whether that is the name of pasted text.
+pub fn is_pasted(name: &str) -> bool {
+    name.starts_with(PASTED)
+}
+/// The same for all that is text and no file.
+pub fn is_words(name: &str) -> bool {
+    is_pasted(name) || name.starts_with(OUTPUT)
 }
 impl Extra {
+    pub fn pasted(text: &str) -> Extra {
+        let text = text.trim_end().replace("\r\n", "\n");
+        let lines = text.lines().count();
+        let size = if lines > 1 { format!("{lines} lines") } else { format!("{} letters", text.chars().count()) };
+        let (text, out) = Self::fit(text);
+        Extra::Words { name: [Some(format!("{PASTED}, {size}")), out].into_iter().flatten().collect::<Vec<_>>().join(", "), text }
+    }
+    /// What a command has written. `wrong`: it did not work.
+    pub fn output(line: &str, said: &str, wrong: bool) -> Extra {
+        let short: String = line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+        let name = if short.is_empty() { format!("{OUTPUT}the terminal") } else { format!("{OUTPUT}{short}") };
+        let said = if said.trim().is_empty() { "(nothing was written)" } else { said };
+        let first = if line.is_empty() { String::new() } else { format!("> {line}\n") };
+        let end = if wrong { "\n(It ended with an error.)" } else { "" };
+        Extra::Words { name, text: Self::fit(format!("{first}{said}{end}")).0 }
+    }
+    /// The text, without its middle if it is too long, and a word about that.
+    fn fit(text: String) -> (String, Option<String>) {
+        if text.len() <= WORDS {
+            return (text, None);
+        }
+        // Whole lines, where there are any.
+        let (mut from, mut to) = (WORDS / 2, text.len() - WORDS / 2);
+        while !text.is_char_boundary(from) {
+            from -= 1;
+        }
+        while !text.is_char_boundary(to) {
+            to += 1;
+        }
+        let from = text[..from].rfind('\n').filter(|i| *i > WORDS / 4).unwrap_or(from);
+        let to = text[to..].find('\n').filter(|i| *i < WORDS / 4).map_or(to, |i| to + i + 1);
+        let out = format!("{} KB left out", (to - from).div_ceil(1024));
+        (format!("{}\n[… {out} here …]\n{}", &text[..from], &text[to..]), Some(out))
+    }
     pub fn name(&self) -> &str {
         match self {
             Extra::File(p) => p.rsplit(['\\', '/']).find(|n| !n.is_empty()).unwrap_or(p),
-            Extra::Picture { name, .. } => name,
+            Extra::Picture { name, .. } | Extra::Words { name, .. } => name,
         }
     }
     /// A picture that was only in memory, and Smooth has been started anew since.
@@ -74,17 +129,22 @@ pub struct Past {
     pub folder: String,
     pub talk: Talk,
 }
-impl Past {
+impl Talk {
     /// What was asked first.
     pub fn title(&self) -> &str {
-        let first = self.talk.turns.iter().find(|t| t.by == By::User);
-        let words = first.map(|t| t.text.as_str()).or(self.talk.waiting.first().map(|w| w.text.as_str())).unwrap_or_default();
+        let first = self.turns.iter().find(|t| t.by == By::User);
+        let words = first.map(|t| t.text.as_str()).or(self.waiting.first().map(|w| w.text.as_str())).unwrap_or_default();
         let line = words.trim().lines().next().unwrap_or_default();
         if line.is_empty() {
             first.and_then(|t| t.with.first()).map_or("…", String::as_str)
         } else {
             line
         }
+    }
+}
+impl Past {
+    pub fn title(&self) -> &str {
+        self.talk.title()
     }
     fn bytes(&self) -> usize {
         self.talk.turns.iter().map(|t| t.text.len() + t.change.as_ref().map_or(0, |c| c.text.len())).sum()
@@ -116,6 +176,7 @@ pub fn blocks(text: &str, with: &[Extra], now: &str) -> Value {
             }
             Extra::Picture { path, .. } if !path.is_empty() => notes.push(format!("The user attached the file {path}")),
             Extra::File(path) => notes.push(format!("The user attached the file {path}")),
+            Extra::Words { name, text } => all.push(say(format!("{name}:\n<pasted>\n{text}\n</pasted>"))),
             Extra::Picture { name, .. } => notes.push(format!("The user attached a picture, {name}, but it is no longer there")),
         }
     }
@@ -234,6 +295,32 @@ impl Chat {
 mod tests {
     use super::*;
     use crate::chat::{question, Said};
+
+    #[test]
+    fn pasted_text_stays_as_it_is() {
+        assert!(!too_much("một dòng\n", 2000) && too_much("một dòng", 3) && !too_much("a\nb\nc", 2000) && too_much(&"a\n".repeat(7), 2000) && too_much(&"a".repeat(601), 2000));
+        let log = (0..300).map(|i| format!("  dòng {i}\tế")).collect::<Vec<_>>().join("\r\n");
+        let e = Extra::pasted(&log);
+        assert!(e.name() == "Pasted text, 300 lines" && is_pasted(e.name()) && !e.lost());
+        let sent = blocks("Sao vậy?", std::slice::from_ref(&e), "9:00");
+        assert!(sent[0]["text"].as_str().unwrap().contains(&log.replace("\r\n", "\n")) && sent[1]["text"] == "Sao vậy?");
+        // It waits with its question, even while Smooth is started anew.
+        let w = Waiting { with: vec![e], ..Default::default() };
+        assert_eq!(serde_json::from_str::<Waiting>(&serde_json::to_string(&w).unwrap()).unwrap().with, w.with);
+        for long in ["ế".repeat(WORDS), "một dòng ế\n".repeat(WORDS / 8)] {
+            let Extra::Words { name, text } = Extra::pasted(&long) else { panic!() };
+            assert!(name.ends_with("KB left out") && text.len() < WORDS + 100 && text.contains("left out here"), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_a_command_has_written() {
+        let Extra::Words { name, text } = Extra::output("cargo  test --workspace --profile fast --locked", "ok", true) else { panic!() };
+        assert!(name == "Output of cargo test --workspace --profile fast --" && is_words(&name) && !is_pasted(&name), "{name}");
+        assert_eq!(text, "> cargo  test --workspace --profile fast --locked\nok\n(It ended with an error.)");
+        let Extra::Words { name, text } = Extra::output("", " \n", false) else { panic!() };
+        assert_eq!((name.as_str(), text.as_str()), ("Output of the terminal", "(nothing was written)"));
+    }
 
     fn picture(path: &str) -> Extra {
         Extra::Picture { name: "Picture".into(), path: path.into(), image: Some(Arc::new(Image { media: "image/png", data: "QUJD".into() })) }

@@ -625,16 +625,47 @@ impl App {
             }
             Act::ChatSession(id) => self.open_session(&id),
             Act::Forgotten(id) => {
-                self.st.chat.forget(id);
+                // Until the list is left it can be brought back.
+                let all = &mut self.st.letter.dropped;
+                match all.iter().position(|d| *d == id) {
+                    Some(i) => _ = all.remove(i),
+                    None => all.push(id),
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::ChatPin => {
+                self.st.chat.pinned ^= true;
                 self.chat_changed();
             }
+            Act::ChatLatest => self.chat_turn(crate::surface::Turned::End),
+            Act::TermShow => self.attach_output(),
+            Act::ChatLarge => {
+                self.st.chat.large ^= true;
+                self.chat_changed();
+            }
+            Act::ChatAgain => {
+                if let Some(w) = self.st.again().cloned() {
+                    self.st.chat.unask(&w.text);
+                    self.ask_claude(w);
+                }
+            }
+            Act::TermFold => {
+                self.st.folded ^= true;
+                if self.st.folded {
+                    self.set_field(Some(Field::Chat));
+                }
+                self.dirty |= topic::VIEW | topic::TERM;
+            }
+            Act::ChatNew if !self.sure(Sure::New, self.st.chat.busy) => {}
             Act::ChatNew => {
+                self.drop_past();
                 self.chat_to = None;
                 self.st.chat.clear();
                 self.set_field(Some(Field::Chat));
                 self.chat_changed();
                 self.look_for_sessions();
             }
+            Act::TermEnd if !self.sure(Sure::Term, self.st.running().is_some()) => {}
             Act::TermEnd => {
                 self.st.term = None;
                 self.st.dock = false;
@@ -646,7 +677,7 @@ impl App {
                 self.dirty |= topic::VIEW | topic::PILL;
             }
             Act::Run(line) => {
-                self.st.dock = true;
+                (self.st.dock, self.st.folded) = (true, false);
                 self.shell_fits();
                 // Two at a time would be typed into each other.
                 if let Some(t) = self.st.term.as_mut().filter(|t| !t.running()) {
@@ -663,6 +694,7 @@ impl App {
                 });
             }
             Act::ChatFolder(Some(f)) => {
+                self.drop_past();
                 self.st.chat.go(&f);
                 self.chat_changed();
                 self.look_for_sessions();
@@ -855,6 +887,8 @@ impl App {
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
             Act::LookForUpdate => self.look_for_update(),
+            // It ends with the new version in its place.
+            Act::Update if !self.may_quit() => {}
             Act::Update => {
                 if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
                     self.st.update.stage = Stage::Fetching(0.0);
@@ -866,6 +900,7 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::Quit if !self.may_quit() => {}
             Act::Quit => self.quit(),
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();

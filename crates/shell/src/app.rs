@@ -3,7 +3,7 @@
 use crate::ask::Audience;
 use crate::icons::FACE;
 use crate::jobs::{self, Link, Loader, Msg};
-use crate::overlay::{floats, holds, in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
+use crate::overlay::{floats, holds, in_the_middle, pinned, Overlay, Panel, Scene, Shown, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
 use crate::ui::g;
@@ -107,6 +107,8 @@ pub enum Tick {
     Reveal,
     /// A finger has rested long enough to mean the right button.
     Hold,
+    /// What had to be asked for twice was asked for once only.
+    Sure,
     /// Is the window on the pointer still wanted there?
     Haul,
     /// Icons of what is being started hop again.
@@ -346,6 +348,8 @@ pub struct App {
     pub soft: bool,
     /// Whose keyboard it was before a panel took it.
     pub before: isize,
+    /// The screen of the pinned chat while something else is open in its place.
+    parked: Option<isize>,
     active: bool,
     tray_menu: Option<TrayMenu>,
     passing: Option<Passing>,
@@ -541,6 +545,7 @@ impl App {
             focus_name: String::new(),
             soft: false,
             before: 0,
+            parked: None,
             passing: None,
             active: false,
             tray_menu: None,
@@ -708,6 +713,9 @@ impl App {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
+            if self.look_away() {
+                self.refresh(topic::VIEW);
+            }
             if self.renew_tip() {
                 self.refresh(topic::VIEW);
             }
@@ -775,6 +783,10 @@ impl App {
     pub fn has_shell(&self, w: &What) -> bool {
         *w == What::Terminal || *w == What::Chat && self.st.docked()
     }
+    /// The chat is open and stays so next to other windows.
+    pub fn pinned(&self) -> bool {
+        pinned(&self.st, self.shown.panel.as_ref(), self.soft)
+    }
     /// What was started has ended. Whoever does not see that is told.
     fn shell_done(&mut self) {
         self.dirty |= topic::VIEW | topic::PILL;
@@ -796,7 +808,7 @@ impl App {
         }
     }
     fn shell_says(&mut self, run: u32, n: crate::term::News) {
-        let open = self.panel().is_some_and(|w| self.has_shell(w));
+        let open = self.panel().is_some_and(|w| *w == What::Terminal || *w == What::Chat && self.st.docked_open());
         let Some(t) = self.st.term.as_mut().filter(|t| t.run == run) else { return };
         use crate::term::News;
         match n {
@@ -827,6 +839,14 @@ impl App {
         }
     }
 
+    /// Take note of whether the newest words of the chat are out of sight. `true` if that has changed.
+    pub fn look_away(&mut self) -> bool {
+        let chat = self.shown.panel.as_ref().filter(|p| p.what == What::Chat && !views::letter::lists(&self.st));
+        let away = chat
+            .and_then(|p| self.screen(p.monitor))
+            .is_some_and(|s| [Slot::Sheet, Slot::Pop, Slot::Bar(Island::Pill)].iter().filter_map(|i| s.surface(*i)).any(|s| s.what == What::Chat && s.page.away()));
+        std::mem::replace(&mut self.st.letter.away, away) != away
+    }
     fn refresh(&mut self, dirty: u32) {
         let mut failed = false;
         let mut whole = dirty == topic::ALL;
@@ -1152,6 +1172,10 @@ impl App {
                 }
             }
             Tick::Hold => self.finger_held(),
+            Tick::Sure => {
+                self.st.sure = None;
+                self.dirty |= topic::VIEW;
+            }
             Tick::Hop => self.hop(),
             Tick::Switcher => self.open_switcher(),
             Tick::Apps => {
@@ -1315,7 +1339,7 @@ impl App {
                 // Clicking anywhere else closes what is open. If it is on another screen, the keyboard has only gone there.
                 let here = |p: &Option<Panel>| p.as_ref().is_some_and(|p| self.screen(p.monitor).is_none_or(|s| s.input == h));
                 // What is in the middle of the screen is a window of its own, and stays next to the others.
-                if !on && !self.soft && here(&self.shown.panel) && !self.panel().is_some_and(|w| in_the_middle(w) || self.has_shell(w)) {
+                if !on && !self.soft && here(&self.shown.panel) && !self.pinned() && !self.panel().is_some_and(|w| in_the_middle(w) || self.has_shell(w)) {
                     if self.panel() == Some(&What::Chat) {
                         self.st.letter.left = Some(Instant::now());
                     }
@@ -1324,7 +1348,7 @@ impl App {
                     if here(&self.shown.menu) {
                         self.close_menu();
                     }
-                    if matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) {
+                    if matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) || self.pinned() && !self.st.docked() {
                         // What is typed now goes elsewhere.
                         self.set_field(None);
                     }
@@ -2260,7 +2284,7 @@ impl App {
     pub fn start_over(&mut self) {
         self.end_peek();
         (self.shown, self.hover, self.edge, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None, None);
-        self.st.keys = None;
+        (self.st.keys, self.parked) = (None, None);
         self.grab = crate::input::Grab::None;
         self.st.pin_drag = None;
         self.st.start_folder = None;
@@ -2404,6 +2428,7 @@ impl App {
         keys::CLIPS.store(on && clips, Relaxed);
         keys::SEARCH.store(g.search_key, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
+        keys::CHAT.store(on && g.chat_key && self.st.cfg.ai.chat, Relaxed);
         let locks = self.st.cfg.pill.changes;
         keys::LOCKS.store(on && locks, Relaxed);
         if win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks) {
@@ -2660,7 +2685,8 @@ impl App {
             if game {
                 // Unless it only seemed to be gone, while Start changed hands in front of it.
                 if !self.theirs.waits() {
-                    self.close(false);
+                    self.parked = None;
+                    self.put_away(false);
                 }
                 self.take_keys();
             } else {
@@ -2859,6 +2885,11 @@ impl App {
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
+        if what == What::Chat {
+            self.parked = None;
+        } else if self.pinned() {
+            self.parked = self.shown.panel.as_ref().map(|p| p.monitor);
+        }
         let fresh = self.panel() != Some(&what);
         if !matches!(self.panel(), Some(What::Quick(_))) {
             self.quick_asked = None;
@@ -2964,6 +2995,7 @@ impl App {
                     self.dirty |= topic::NOTES;
                 }
                 self.st.letter.past = false;
+                self.st.letter.since = Some(Instant::now());
                 self.set_field(Some(Field::Chat));
                 self.near_files();
                 self.look_for_sessions();
@@ -3031,8 +3063,20 @@ impl App {
             _ => {}
         }
     }
-    /// Close what is open. `back`: return the keyboard to whoever had it.
+    /// Close what is open. `back`: return the keyboard to whoever had it. Without that it only makes room for something else,
+    /// and next to that a pinned chat stays.
     pub fn close(&mut self, back: bool) {
+        if back || !self.pinned() {
+            return self.put_away(back);
+        }
+        self.end_peek();
+        self.clear_tray_menu();
+        self.close_menu();
+        self.shown.tip = None;
+        self.dirty |= topic::VIEW;
+    }
+    /// The same for a pinned chat, too.
+    pub fn put_away(&mut self, back: bool) {
         self.end_peek();
         if matches!(self.grab, crate::input::Grab::Start { .. }) {
             win::capture(None);
@@ -3042,6 +3086,9 @@ impl App {
         self.close_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
+        if p.what == What::Chat {
+            self.drop_past();
+        }
         self.cover();
         match p.what {
             What::Switcher => self.clear_switch(),
@@ -3066,6 +3113,14 @@ impl App {
             self.hand_back();
         }
         self.before = 0;
+        // What was open in the place of the pinned chat is gone. It comes back without the keyboard.
+        if let Some(m) = self.parked.take().filter(|_| p.what != What::Chat && self.st.chat.pinned) {
+            if let Some(from) = self.screen(m).map(|s| s.island(Island::Pill).unwrap_or_else(|| s.anchor(&self.st))) {
+                self.shown.panel = Some(Panel { what: What::Chat, monitor: m, from });
+                self.st.monitor = m;
+                self.watch(Some(&What::Chat));
+            }
+        }
         self.leave_to_game();
     }
     /// While the switcher is open a click anywhere is about it, on every screen. It has no focus to lose that would tell of
@@ -3540,6 +3595,9 @@ impl App {
         }
         self.chat_changed();
         if !self.st.chat.busy {
+            if !wrong {
+                self.st.letter.sent = None;
+            }
             self.chat_to = None;
             self.near_files();
             // The next one would run into the same limit, or go on from something that is not there.
@@ -3710,6 +3768,26 @@ impl App {
         self.say_long(&title, when.trim_end(), To::Event(link));
     }
     /// Say something that somebody who has just left the desk should still find.
+    /// Whether that may end what still runs: when it is asked for twice in a row.
+    pub fn sure(&mut self, of: Sure, runs: bool) -> bool {
+        if !runs || self.st.sure == Some(of) {
+            self.st.sure = None;
+            self.cancel(Tick::Sure);
+            return true;
+        }
+        self.st.sure = Some(of);
+        // Somebody has to find the menu again.
+        self.later(Tick::Sure, if of == Sure::Quit { 15_000 } else { 4000 });
+        self.dirty |= topic::VIEW;
+        false
+    }
+    pub fn may_quit(&mut self) -> bool {
+        let ok = self.sure(Sure::Quit, self.st.at_work());
+        if !ok {
+            self.say_long(if self.st.chat.busy { "Claude is still working" } else { "A command is still running" }, "Do that once more, and it ends", To::Chat);
+        }
+        ok
+    }
     fn say_long(&mut self, title: &str, body: &str, to: To) {
         self.say(title, body);
         if let Some(t) = &mut self.st.toast {
@@ -3785,7 +3863,7 @@ impl App {
         if g(&was) != g(&now) {
             self.take_over();
             self.look_around();
-        } else if was.pill.changes != now.pill.changes {
+        } else if (was.pill.changes, was.general.chat_key, was.ai.chat) != (now.pill.changes, now.general.chat_key, now.ai.chat) {
             self.take_keys();
         }
         if !now.alerts.shots || !now.feeds.clipboard {
@@ -3972,6 +4050,7 @@ impl App {
         // From now on nobody is told that this copy is running, so another one can take its place.
         win::destroy(self.host);
         self.screen_time();
+        self.drop_past();
         self.save_now();
         audio::stop_listening();
         keys::stop();

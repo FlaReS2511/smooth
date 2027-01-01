@@ -293,19 +293,31 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Update
         }
         "chat" | "chat-words" | "chat-writing" | "chat-commands" | "chat-files" | "chat-empty" | "chat-letter" | "chat-tasks-letter" | "chat-held" | "chat-past" | "chat-asks" | "chat-question"
-        | "chat-terminal" | "chat-tasks" | "chat-tasks-long" | "chat-change" | "chat-edit" | "pill-tasks" | "pill-chat" | "pill-chat-asks" | "pill-terminal" => {
+        | "chat-terminal" | "chat-tasks" | "chat-tasks-long" | "chat-change" | "chat-edit" | "chat-large" | "chat-lines" | "chat-failed" | "chat-over" | "chat-folded" | "pill-tasks" | "pill-chat"
+        | "pill-chat-asks" | "pill-terminal" => {
             use smooth_core::chat::{hear, Said};
             let ask = |tool: &str, input: &str, more: &str| {
                 hear(&format!(r#"{{"type":"control_request","request_id":"r","request":{{"subtype":"can_use_tool","tool_name":"{tool}","input":{input}{more}}}}}"#)).remove(0)
             };
-            if name.ends_with("terminal") {
+            if name.ends_with("terminal") || name == "chat-over" || name == "chat-folded" {
                 // A real one, for a moment.
                 let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+                let titles = Arc::new(std::sync::Mutex::new(vec![]));
                 let grid = views::terminal::grid(st, &Gfx::fonts().unwrap(), ctx, &What::Chat);
-                if let Ok(mut t) = crate::term::Terminal::start(1, grid, std::env::temp_dir(), |_| {}) {
+                if let Ok(mut t) = crate::term::Terminal::start(1, grid, std::env::temp_dir(), {
+                    let titles = titles.clone();
+                    move |n| {
+                        if let crate::term::News::Title(s) = n {
+                            titles.lock().unwrap().push(s);
+                        }
+                    }
+                }) {
                     std::thread::sleep(Duration::from_millis(1500));
-                    t.run("ping -n 60 127.0.0.1");
+                    t.run(if name.ends_with("terminal") { "ping -n 60 127.0.0.1" } else { "ping -n 2 127.0.0.1" });
                     std::thread::sleep(Duration::from_millis(3500));
+                    for s in std::mem::take(&mut *titles.lock().unwrap()) {
+                        t.titled(s);
+                    }
                     (st.term, st.dock) = (Some(t), true);
                 }
             }
@@ -360,12 +372,15 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     carry(2, Some(Extra::File(r"C:\Code\notes\settings.rs".into())), None),
                     carry(3, Some(look("Ảnh chụp màn hình 2026-12-31.png")), Some(sky(3))),
                     carry(4, None, None),
+                    carry(5, Some(Extra::pasted(&"a\n".repeat(42))), None),
                 ];
+                st.sure = (name == "chat-tasks-letter").then_some(Sure::New);
                 if name == "chat-held" {
+                    st.chat.pinned = true;
                     st.chat.hold();
                     st.chat.take(1, Said::End(None));
                     st.letter.with.clear();
-                    st.chat.now.turns[0].with = vec!["Picture".into(), "settings.rs".into()];
+                    st.chat.now.turns[0].with = vec!["Picture".into(), "settings.rs".into(), Extra::pasted(&"a\n".repeat(42)).name().into()];
                 }
             }
             if name == "chat-past" {
@@ -384,13 +399,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     st.chat.clear();
                 }
                 (st.letter.past, st.field) = (true, None);
+                st.letter.dropped.push(2);
             }
-            if name == "chat-words" || name == "chat-writing" {
+            if matches!(name, "chat-words" | "chat-writing" | "chat-large" | "chat-lines") {
                 let all = "## Đã sửa xong\n\nMình sửa **ba chỗ** trong `src/settings.rs`, và *một chỗ nhỏ* ở page.rs:\n\n- Nút **Lưu** giờ ghi cả `[look]` lẫn `font`\n- Đọc thêm ở [trang này](https://example.com/look), nhất là phần nói về cách chọn màu cho giao diện tối\n  - Mục con, kèm `cargo test`\n1. Chạy lại\n2. Bấm thử\n\n> Chưa thử trên màn hình thứ hai.\n\n| Bài | Kết quả |\n|---|---|\n| core | **đạt** |\n| shell | đạt |\n\n```powershell\ncargo test --workspace\n```\nXong thì bảo mình nhé, còn *vướng";
-                let to = if name == "chat-words" { all.len() } else { all.find("trang này").unwrap() + 4 };
+                let to = if name != "chat-writing" { all.len() } else { all.find("trang này").unwrap() + 4 };
                 st.chat.take(1, Said::Text(all[..to].into()));
                 st.near = crate::near::Near::staged(&["src/settings.rs", "page.rs"], &[]);
-                if name == "chat-words" {
+                if name != "chat-writing" {
                     st.chat.take(1, Said::End(None));
                 }
             }
@@ -417,6 +433,23 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             if name.ends_with("-asks") {
                 let rules = r#","permission_suggestions":[{"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"cargo test *"}]}]"#;
                 st.chat.take(1, ask("Bash", r#"{"command":"cargo test --workspace","description":"Run all tests"}"#, rules));
+            }
+            if name == "chat-large" || name == "chat-folded" {
+                st.chat.large = name == "chat-large";
+                st.folded = !st.chat.large;
+            }
+            if name == "chat-lines" {
+                let lines = "Sửa giúp mình mấy chỗ này nhé:\n- nút Lưu ở trang cài đặt\n- chữ bị lệch so với cái nút ở góc bên phải, xem lại cả hai màn hình\nXong thì chạy test";
+                st.drafts.insert(Field::Chat, TextBox { many: true, ..TextBox::new(lines) });
+                st.letter.away = true;
+            }
+            if name == "chat-over" || name == "chat-folded" {
+                st.chat.take(1, Said::End(None));
+            }
+            if name == "chat-failed" {
+                st.chat.take(1, Said::End(Some("API Error: Connection error.".into())));
+                let w = smooth_core::letter::Waiting { id: 1, text: "Sửa lỗi ở trang cài đặt rồi chạy test nhé".into(), with: vec![], held: false };
+                st.letter.sent = Some((st.chat.run, st.chat.folder.clone(), w));
             }
             if name == "chat-question" {
                 st.chat.take(1, ask("AskUserQuestion", r#"{"questions":[{"question":"Which colour should the button have?","options":[{"label":"Blue"},{"label":"Green"}]}]}"#, ""));

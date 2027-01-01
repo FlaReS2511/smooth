@@ -1,4 +1,4 @@
-//! A single-line text field without the drawing. Positions count characters, not bytes.
+//! A text field without the drawing, of a single line unless it says otherwise. Positions count characters, not bytes.
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Preedit {
@@ -16,6 +16,8 @@ pub struct TextBox {
     pub anchor: usize,
     /// Active input-method composition, not yet committed to `text`.
     pub preedit: Option<Preedit>,
+    /// It keeps line breaks, and has room for more.
+    pub many: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,9 +54,20 @@ fn joined(c: &[char], i: usize) -> bool {
 }
 
 impl TextBox {
+    /// Nothing that is typed here is longer; a whole log pasted by mistake is.
+    const MOST: usize = 2000;
+    const MANY: usize = 20_000;
     pub fn new(text: &str) -> Self {
         let n = text.chars().count();
-        Self { text: text.into(), caret: n, anchor: n, preedit: None }
+        Self { text: text.into(), caret: n, anchor: n, ..Self::default() }
+    }
+    /// How many characters it takes.
+    pub fn most(&self) -> usize {
+        if self.many {
+            Self::MANY
+        } else {
+            Self::MOST
+        }
     }
     pub fn len(&self) -> usize {
         self.text.chars().count()
@@ -66,7 +79,7 @@ impl TextBox {
         self.preedit.as_ref().is_some_and(|p| !p.text.is_empty())
     }
     pub fn set(&mut self, text: &str) {
-        *self = Self::new(text);
+        *self = Self { many: self.many, ..Self::new(text) };
     }
     pub fn selection(&self) -> (usize, usize) {
         (self.caret.min(self.anchor), self.caret.max(self.anchor))
@@ -133,12 +146,14 @@ impl TextBox {
         self.preedit = None;
     }
     pub fn insert(&mut self, s: &str) {
-        // One line only: pasted line breaks become spaces.
-        let clean = Self::clean_line(s);
+        let clean = if self.many {
+            s.replace("\r\n", "\n").chars().map(|c| if c == '\r' { '\n' } else { c }).map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect()
+        } else {
+            // One line only: pasted line breaks become spaces.
+            Self::clean_line(s)
+        };
         let (a, b) = self.selection();
-        // Nothing that is typed here is longer; a whole log pasted by mistake is.
-        const MOST: usize = 2000;
-        let clean: String = clean.chars().take(MOST.saturating_sub(self.len() - (b - a))).collect();
+        let clean: String = clean.chars().take(self.most().saturating_sub(self.len() - (b - a))).collect();
         self.replace(a, b, &clean);
     }
     fn to(&self, m: Move) -> usize {
@@ -147,8 +162,9 @@ impl TextBox {
         match m {
             Move::Left => (0..i).rev().find(|&i| !joined(&c, i)).unwrap_or(0),
             Move::Right => (i + 1..c.len()).find(|&i| !joined(&c, i)).unwrap_or(c.len()),
-            Move::Start => 0,
-            Move::End => c.len(),
+            // Of its line, where there are several.
+            Move::Start => c[..i].iter().rposition(|c| *c == '\n').map_or(0, |n| n + 1),
+            Move::End => c[i..].iter().position(|c| *c == '\n').map_or(c.len(), |n| i + n),
             Move::WordLeft => {
                 while i > 0 && c[i - 1].is_whitespace() {
                     i -= 1;
@@ -223,6 +239,30 @@ mod tests {
         t.go(Move::Start, false);
         t.delete(Move::Right);
         assert_eq!((t.text.as_str(), t.caret), ("ół", 0));
+    }
+    #[test]
+    fn several_lines() {
+        let mut t = TextBox { many: true, ..Default::default() };
+        t.insert("một\r\nhai\tba\rbốn");
+        assert_eq!(t.text, "một\nhai ba\nbốn");
+        t.place(6, false);
+        t.go(Move::Start, false);
+        assert_eq!(t.caret, 4);
+        t.go(Move::End, true);
+        assert_eq!(t.selected(), "hai ba");
+        t.go(Move::Right, false);
+        t.go(Move::Right, false);
+        t.delete(Move::Left);
+        assert_eq!(t.text, "một\nhai babốn");
+        t.set_preedit("tiê", 3);
+        assert_eq!((t.display_text().as_str(), t.display_caret()), ("một\nhai batiêbốn", 13));
+        t.commit_preedit("tiế");
+        t.insert("\n");
+        assert_eq!(t.text, "một\nhai batiế\nbốn");
+        t.insert(&"a".repeat(30_000));
+        assert_eq!(t.len(), 20_000);
+        t.set("x");
+        assert!(t.many);
     }
     #[test]
     fn selections() {

@@ -102,6 +102,7 @@ pub mod g {
     pub const PICKER: char = '\u{EF3C}';
     pub const ACCESS: char = '\u{E776}';
     pub const ENLARGE: char = '\u{E740}';
+    pub const SHRINK: char = '\u{E73F}';
     pub const EDIT: char = '\u{E70F}';
     pub const QR: char = '\u{ED14}';
     pub const KEY: char = '\u{E8D7}';
@@ -285,6 +286,9 @@ impl Out {
         self.marquee.iter_mut().chain(&mut self.verse).for_each(|t| flip(&mut t.0));
     }
 }
+
+/// Around the words in a field of several lines.
+const PAPER: (f32, f32) = (14.0, 12.5);
 
 pub struct Ui<'a, 'p> {
     pub p: &'a mut Painter<'p>,
@@ -500,6 +504,58 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.edit(a, f, placeholder, size);
     }
     /// The text of a field, its selection, inline IME composition and caret.
+    /// How high a field of several lines has to be for what is in it, and no higher than `most` lines.
+    pub fn paper_high(sh: &smooth_compose::painter::Shared, st: &State, f: Field, w: f32, size: f32, most: usize) -> f32 {
+        let high = |s: &str| sh.sheet_high(s, size, w - PAPER.0 * 2.0);
+        let text = st.drafts.get(&f).map(|t| t.display_text()).unwrap_or_default();
+        let line = high("");
+        (high(&text).min(line * most as f32) + PAPER.1 * 2.0).ceil()
+    }
+    /// A field of several lines. What does not fit scrolls with the caret.
+    pub fn paper(&mut self, r: Rect, f: Field, placeholder: &str, size: f32) {
+        let on = self.st.field == Some(f);
+        self.plate(r, 14.0, if on { self.c.raised } else { self.c.well });
+        if on && self.c.edge.is_some() {
+            self.chosen(r, 14.0, 0.0);
+        }
+        let s = self.spot(r, placeholder, 14.0, Act::Field(f));
+        s.role = Role::Field;
+        s.glow = None;
+        let a = r.inset(PAPER.0, PAPER.1);
+        let empty = Default::default();
+        let t = self.st.drafts.get(&f).unwrap_or(&empty);
+        let shown = if on { t.display_text() } else { t.text.clone() };
+        if shown.is_empty() {
+            self.text(placeholder, r.inset(PAPER.0, 0.0), size, 400, self.c.faint);
+        }
+        let mirrored = self.p.mirrored();
+        let Some(sheet) = self.p.shared().sheet(&shown, size, a.w, mirrored) else { return };
+        let (x, y, line) = sheet.spot(if on { t.display_caret() } else { t.caret });
+        let high = sheet.high();
+        let shift = if high <= a.h + 1.0 { (high - a.h) / 2.0 } else { (y + line - a.h).max(0.0) };
+        let all = rect(a.x, a.y - shift, a.w, high);
+        self.out.edits.push((f, all, size));
+        // Lengths of the layout are counted from the left, those of a page from where lines begin.
+        let place = |r: Rect| rect(all.x + if mirrored { a.w - r.right() } else { r.x }, all.y + r.y, r.w, r.h);
+        self.p.clip(a.inset(-2.0, 0.0));
+        let preedit = on.then(|| t.preedit_range()).flatten();
+        if on && preedit.is_none() {
+            for r in sheet.pieces(t.selection()) {
+                self.p.fill(place(r), 4.0, self.c.accent.alpha(0.35));
+            }
+        }
+        if !shown.is_empty() {
+            self.p.sheet(&sheet, all, self.c.text);
+        }
+        for r in preedit.map(|p| sheet.pieces(p)).unwrap_or_default() {
+            let r = place(r);
+            self.p.fill(rect(r.x, r.bottom() - 2.0, r.w.max(2.0), 1.5), 0.75, self.c.accent.alpha(0.85));
+        }
+        self.p.unclip();
+        if on {
+            self.out.caret = Some(place(rect(x.min(a.w - 1.0), y, 1.6, line)));
+        }
+    }
     pub fn edit(&mut self, mut a: Rect, f: Field, placeholder: &str, size: f32) {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);

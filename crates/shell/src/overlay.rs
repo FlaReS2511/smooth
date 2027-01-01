@@ -68,11 +68,16 @@ pub fn floats(st: &State, w: &What) -> bool {
     panel_owner(w).is_some() && (st.cfg.bar.floats() || *w == What::Start && st.cfg.search.start_at != StartAt::Pill)
 }
 
-/// The screen where a panel decides whether the pill is in the corner, and what it decides. The chat stays where the pill was.
+/// The screen where a panel decides whether the pill is in the corner, and what it decides. The chat stays where the pill was,
+/// and next to other windows it is in the corner, where it covers the least.
 /// All else that grows out of the pill does so in its usual place, unless a pointer that rests on the pill holds it open.
 pub fn holds(st: &State, p: &Panel, soft: bool) -> Option<(isize, bool)> {
     let chat = p.what == What::Chat;
-    (chat || p.what != What::Terminal && grows_from(st, &p.what) == Some(Island::Pill)).then(|| (p.monitor, (chat || soft) && st.cornered(p.monitor)))
+    (chat || p.what != What::Terminal && grows_from(st, &p.what) == Some(Island::Pill)).then(|| (p.monitor, pinned(st, Some(p), soft) || (chat || soft) && st.cornered(p.monitor)))
+}
+/// Whether this is the chat and stays open next to other windows. Opened by pointing it still leaves with the pointer.
+pub fn pinned(st: &State, p: Option<&Panel>, soft: bool) -> bool {
+    st.chat.pinned && !soft && p.is_some_and(|p| p.what == What::Chat)
 }
 
 /// The island that normally expands, even when the panel is set to float.
@@ -1648,6 +1653,31 @@ mod tests {
         }
         st.chat_at = holds(&st, &on(What::Start), false);
         assert!(!st.cornered(0) && st.cornered(1));
+    }
+    #[test]
+    fn a_pinned_chat_stays_in_the_corner() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let on = |what| Panel { what, monitor: 0, from: Rect::default() };
+        let chat = on(What::Chat);
+        // Nobody works, so it opens in the middle.
+        assert_eq!(holds(&st, &chat, false), Some((0, false)));
+        assert!(!pinned(&st, Some(&chat), false));
+        st.chat.pinned = true;
+        assert_eq!(holds(&st, &chat, false), Some((0, true)));
+        assert!(pinned(&st, Some(&chat), false));
+        assert!(!pinned(&st, Some(&chat), true) && !pinned(&st, None, false), "pointing at it is not opening it");
+        // All else is where it always is.
+        st.chat_at = holds(&st, &chat, false);
+        for what in [What::Start, What::Home, What::Clips] {
+            assert!(!pinned(&st, Some(&on(what.clone())), false));
+            st.chat_at = None;
+            assert_eq!(holds(&st, &on(what), false), Some((0, false)));
+        }
+        // Let go of, it does not jump away from the pointer.
+        st.chat_at = Some((0, true));
+        st.chat.pinned = false;
+        assert_eq!(holds(&st, &chat, false), Some((0, true)));
     }
     #[test]
     fn a_pill_never_lies_on_what_is_open_beside_an_upright_bar() {

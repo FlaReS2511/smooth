@@ -12,6 +12,7 @@ use alacritty_terminal::term::{self, TermMode};
 use alacritty_terminal::tty::{self, Options, Shell};
 use alacritty_terminal::vte::ansi::{Color as Ink, CursorShape, NamedColor, Rgb};
 use smooth_core::color::{rgb, Color};
+use smooth_core::letter::Extra;
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -20,6 +21,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Lines that can be scrolled back to.
 const HISTORY: usize = 5000;
+/// So many lines are searched for what a command has written, and so many of the last ones are told.
+const LOOKED: i32 = 2000;
+const SAID: usize = 200;
 /// The ground is dark in both looks, as programs choose their colours for that.
 pub const GROUND: Color = rgb(0x1f1e1d);
 const TEXT: Color = rgb(0xe8e6dc);
@@ -143,6 +147,8 @@ pub struct Terminal {
     until: u32,
     pub task: Option<Task>,
     stopped: bool,
+    /// Where the command was written: how many lines were above it, and how wide they were.
+    from: (usize, u16),
     /// Which one this is: an earlier one may still have something to say.
     pub run: u32,
     pub size: Grid,
@@ -178,7 +184,7 @@ impl Terminal {
         let events = EventLoop::new(grid.clone(), ear.clone(), pty, true, false)?;
         let _ = ear.0.to.set(events.channel());
         events.spawn();
-        Ok(Terminal { grid, ear, prompts: 0, until: 0, task: None, stopped: false, run, size, title: String::new(), preedit: String::new(), awake: false })
+        Ok(Terminal { grid, ear, prompts: 0, until: 0, task: None, stopped: false, from: (0, 0), run, size, title: String::new(), preedit: String::new(), awake: false })
     }
     fn send(&self, m: Msg) {
         if let Some(to) = self.ear.0.to.get() {
@@ -208,6 +214,10 @@ impl Terminal {
     fn begin(&mut self, line: &str) {
         // The first prompt only says that the shell is there.
         self.until = self.prompts.max(1) + 1;
+        {
+            let g = self.grid.lock();
+            self.from = ((g.grid().history_size() as i32 + g.grid().cursor.point.line.0).max(0) as usize, self.size.cols);
+        }
         self.task = Some(Task { line: line.into(), how: How::Running });
     }
     /// There is another title. `true`: with that, what ran has ended.
@@ -323,6 +333,15 @@ impl Terminal {
         }
     }
 
+    /// What the last command has written, once it is over.
+    pub fn output(&self) -> Option<Extra> {
+        let t = self.task.as_ref().filter(|_| !self.running())?;
+        let said = {
+            let g = self.grid.lock();
+            written(&g, self.from, &t.line)
+        };
+        Some(Extra::output(&t.line, &said, t.how == How::Failed))
+    }
     pub fn sight(&self) -> Sight {
         see(&self.grid.lock())
     }
@@ -333,6 +352,35 @@ pub struct Held {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+}
+/// What stands between the line with the command and the prompt after it, or the end of that. `from`: how many lines were above the
+/// command, and how wide they were. That only helps as long as no line was broken anew or has fallen out of the history.
+fn written<T>(g: &term::Term<T>, (from, cols): (usize, u16), line: &str) -> String {
+    let (above, now) = (g.grid().history_size(), g.grid().cursor.point.line.0);
+    let known = g.columns() == cols as usize && above < HISTORY && from as i32 <= above as i32 + now;
+    let first = if known { from as i32 - above as i32 } else { (now - LOOKED).max(-(above as i32)) };
+    let first = first.max(now - LOOKED);
+    let all = g.bounds_to_string(Point::new(Line(first), Column(0)), Point::new(Line(now), g.last_column()));
+    between(&all, line, known)
+}
+/// `known`: it begins with the command.
+fn between(all: &str, line: &str, known: bool) -> String {
+    let mut all: Vec<&str> = all.lines().map(str::trim_end).collect();
+    // The next prompt.
+    all.pop();
+    let is = |l: &&str| !line.is_empty() && l.ends_with(line.trim_end());
+    let at = if known { all.iter().take(3).position(is) } else { all.iter().rposition(is) };
+    let all = &all[at.map_or(0, |i| i + 1)..];
+    let from = all.iter().position(|l| !l.is_empty()).unwrap_or(all.len());
+    let to = all.iter().rposition(|l| !l.is_empty()).map_or(from, |i| i + 1);
+    let all = &all[from..to];
+    let out = all.len().saturating_sub(SAID);
+    let end = all[out..].join("\n");
+    if out > 0 {
+        format!("[… {out} lines left out here …]\n{end}")
+    } else {
+        end
+    }
 }
 /// What a terminal sends for a key. Letters, also those with Ctrl, come as letters.
 fn key_bytes(k: VIRTUAL_KEY, h: Held, app: bool) -> Option<Vec<u8>> {
@@ -487,6 +535,26 @@ mod tests {
         // Turned round, and in a colour of its own.
         let s = see(&shown(4, 1, "\x1b[7ma\x1b[0;48;2;1;2;3m \x1b[0m\x1b[?25l"));
         assert_eq!((s.runs[0].ink, s.runs[0].ground, s.runs[1].ground, s.cursor), (GROUND, Some(TEXT), Some(rgb(0x010203)), None));
+    }
+    #[test]
+    fn what_a_command_has_written_is_found() {
+        let said = "old\r\nPS C:\\> ping x\r\n\r\nReply 1  \r\nReply 2\r\n\r\nPS C:\\> ";
+        for (rows, from) in [(20, 1), (3, 1)] {
+            let t = shown(30, rows, said);
+            assert_eq!(written(&t, (from, 30), "ping x"), "Reply 1\nReply 2", "{rows}");
+            // The panel has another width by now, so the command is looked for.
+            assert_eq!(written(&t, (17, 44), "ping x"), "Reply 1\nReply 2", "{rows}");
+        }
+        // The screen was wiped meanwhile.
+        assert_eq!(written(&shown(30, 5, "PS C:\\> "), (40, 30), "cls"), "");
+        // Typed by hand: the line itself says what it was.
+        assert_eq!(written(&shown(30, 9, "PS> dir\r\na\r\nPS> "), (0, 30), ""), "PS> dir\na");
+        let many: String = (0..500).map(|i| format!("{i}\r\n")).collect();
+        let s = written(&shown(30, 9, &format!("PS> x y\r\n{many}PS> ")), (0, 30), "x y");
+        assert!(s.starts_with("[… 300 lines left out here …]\n300\n") && s.ends_with("\n499"), "{s}");
+        // A line that was broken is one.
+        let t = shown(10, 9, "PS> x y\r\n0123456789abc\r\nPS> ");
+        assert_eq!(written(&t, (0, 10), "x y"), "0123456789abc");
     }
     #[test]
     fn scrolls_back() {

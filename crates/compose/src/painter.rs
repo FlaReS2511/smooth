@@ -1,7 +1,7 @@
 //! A small vocabulary for drawing interface: rounded boxes, text, icons, rings, charts.
 //! All coordinates are device-independent pixels.
 use crate::gfx::Gfx;
-use crate::reading::{reads_rtl, shown};
+use crate::reading::{reads_rtl, shown, starts_rtl};
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
 use std::cell::{Cell, RefCell};
@@ -85,6 +85,64 @@ pub struct Shared {
 /// The size of a line of text, by its text, size, weight and digits.
 type Widths = HashMap<(String, u32, u16, char), (f32, f32)>;
 
+/// Text of several lines that somebody types. Places count characters, and are measured from its top left corner.
+pub struct Sheet {
+    l: IDWriteTextLayout,
+    text: String,
+}
+impl Sheet {
+    fn units(&self, n: usize) -> u32 {
+        self.text.chars().take(n).map(char::len_utf16).sum::<usize>() as u32
+    }
+    fn chars(&self, units: u32) -> usize {
+        let mut n = 0;
+        self.text
+            .chars()
+            .take_while(|c| {
+                n += c.len_utf16() as u32;
+                n <= units
+            })
+            .count()
+    }
+    pub fn high(&self) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { self.l.GetMetrics(&mut m) }.map_or(0.0, |()| m.height)
+    }
+    /// Where the caret stands behind so many characters: its place, the top of the line, and how high that is.
+    pub fn spot(&self, at: usize) -> (f32, f32, f32) {
+        let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        let _ = unsafe { self.l.HitTestTextPosition(self.units(at), false, &mut x, &mut y, &mut m) };
+        (x, y, m.height)
+    }
+    /// The place between two characters that is nearest to a point.
+    pub fn char(&self, x: f32, y: f32) -> usize {
+        let (mut trail, mut inside, mut m) = (BOOL(0), BOOL(0), DWRITE_HIT_TEST_METRICS::default());
+        if unsafe { self.l.HitTestPoint(x, y, &mut trail, &mut inside, &mut m) }.is_err() {
+            return 0;
+        }
+        let before = self.chars(m.textPosition);
+        let after = self.chars(m.textPosition + if trail.as_bool() { m.length } else { 0 });
+        // Behind the last one of a line begins the next.
+        if self.spot(after).1 > m.top + 1.0 {
+            before
+        } else {
+            after
+        }
+    }
+    /// What the characters from `from` to `to` cover.
+    pub fn pieces(&self, (from, to): (usize, usize)) -> Vec<Rect> {
+        let (at, end) = (self.units(from), self.units(to));
+        if at >= end {
+            return vec![];
+        }
+        let mut found = vec![DWRITE_HIT_TEST_METRICS::default(); (end - at) as usize + 1];
+        let mut n = 0;
+        if unsafe { self.l.HitTestTextRange(at, end - at, 0.0, 0.0, Some(&mut found), &mut n) }.is_err() {
+            return vec![];
+        }
+        found.iter().take(n as usize).map(|m| rect(m.left, m.top, m.width, m.height)).collect()
+    }
+}
 impl Shared {
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
         unsafe {
@@ -232,8 +290,27 @@ impl Shared {
     }
     /// How high code gets in lines of this width.
     pub fn code_height(&self, text: &str, size: f32, w: f32) -> f32 {
-        let mut m = DWRITE_TEXT_METRICS::default();
-        self.code(text, size, w).and_then(|l| unsafe { l.GetMetrics(&mut m) }).map_or(0.0, |_| m.height.ceil())
+        self.high((text, size.to_bits(), w.to_bits(), "code"), || {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            self.code(text, size, w).and_then(|l| unsafe { l.GetMetrics(&mut m) }).ok().map(|_| m.height.ceil())
+        })
+    }
+    /// How high something gets, which is only found out once. `None`: it could not be told, and may be the next time.
+    fn high(&self, of: impl std::hash::Hash, find: impl FnOnce() -> Option<f32>) -> f32 {
+        use std::hash::Hasher;
+        let mut key = std::hash::DefaultHasher::new();
+        of.hash(&mut key);
+        let key = key.finish();
+        if let Some(h) = self.highs.borrow().get(&key) {
+            return *h;
+        }
+        let Some(h) = find() else { return 0.0 };
+        let mut all = self.highs.borrow_mut();
+        if all.len() > 4000 {
+            all.clear();
+        }
+        all.insert(key, h);
+        h
     }
     /// How wide and how high a letter of a terminal is.
     pub fn cell(&self, size: f32) -> (f32, f32) {
@@ -395,6 +472,21 @@ impl Shared {
             Ok(()) => x,
             Err(_) => 0.0,
         }
+    }
+    /// Several lines of what somebody types, broken at `w`.
+    pub fn sheet(&self, text: &str, size: f32, w: f32, mirrored: bool) -> Option<Sheet> {
+        let rtl = starts_rtl(text);
+        let align = if mirrored != rtl { Align::Right } else { Align::Left };
+        let f = self.format(size, 400, align, true, false, rtl).ok()?;
+        unsafe {
+            let l = self.dwrite.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(), &f, w, 1e5).ok()?;
+            l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX }).ok()?;
+            Some(Sheet { l, text: text.into() })
+        }
+    }
+    /// How high that is.
+    pub fn sheet_high(&self, text: &str, size: f32, w: f32) -> f32 {
+        self.high(("sheet", text, size.to_bits(), w.to_bits()), || Some(self.sheet(text, size, w, false)?.high()))
     }
     /// Where the characters from `from` to `to` are: left and right edges, counted from the left edge of a typed line. There
     /// are several pieces where words run in both directions.
@@ -720,6 +812,13 @@ impl<'a> Painter<'a> {
     }
     /// What somebody has typed or copied: whole, with the digits it has, and from the side where the layout begins. It is laid
     /// out just as `caret_at` and `pieces` see it, so a space at the end counts too.
+    pub fn sheet(&self, s: &Sheet, a: Rect, col: Color) {
+        let a = self.at(a);
+        if let Some(b) = self.brush(col) {
+            unsafe { self.dc.DrawTextLayout(v2(a.x, a.y), &s.l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
+        }
+    }
+    /// One line of what somebody types.
     pub fn typed(&self, s: &str, a: Rect, size: f32, weight: u16, col: Color, rtl: bool) {
         let (Some(b), Ok((l, w))) = (self.brush(col), self.gfx.shared.line(s, size, weight, rtl)) else { return };
         let at = self.at(rect(a.x, a.y, w, a.h));
@@ -778,6 +877,9 @@ impl<'a> Painter<'a> {
     }
     /// Code, broken into lines as wide as `a`. It is read from the left in every language.
     pub fn code(&self, s: &str, a: Rect, size: f32, col: Color) {
+        if !self.sees(a) {
+            return;
+        }
         let a = self.at(a);
         if let (Some(b), Ok(l)) = (self.brush(col), self.gfx.shared.code(s, size, a.w)) {
             unsafe { self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
@@ -794,7 +896,8 @@ impl<'a> Painter<'a> {
     }
     /// How high the text gets when it is broken into lines of this width.
     pub fn height(&self, s: &str, size: f32, weight: u16, w: f32) -> f32 {
-        self.gfx.shared.measured(s, size, weight, Some(w), self.zero()).1
+        let (sh, zero) = (&self.gfx.shared, self.zero());
+        sh.high((s, size.to_bits(), weight, w.to_bits(), zero), || Some(sh.measured(s, size, weight, Some(w), zero).1).filter(|h| *h > 0.0))
     }
     /// A glyph from the system icon font, centred in `a`.
     pub fn icon(&self, glyph: char, a: Rect, size: f32, col: Color) {

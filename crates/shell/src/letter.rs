@@ -6,8 +6,10 @@
 use crate::app::App;
 use crate::jobs::Msg;
 use crate::state::*;
+use crate::surface::Turned;
 use crate::views::topic;
 use smooth_compose::Bitmap;
+use smooth_core::chat::By;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::letter::{base64, Extra, Image, Waiting};
@@ -32,6 +34,9 @@ const FACE: u32 = 72;
 /// Whoever goes to fetch a file for the chat clicks somewhere else and closes it. So long it opens again under what is dragged.
 const FETCHING: Duration = Duration::from_secs(60);
 
+/// A key answers Claude only once one has had the time to see what it asks.
+const SEEN: Duration = Duration::from_millis(600);
+
 /// Something beside the field of the chat.
 pub struct Carry {
     pub id: u64,
@@ -55,6 +60,17 @@ pub struct Letter {
     /// What Claude Code has kept for the folder `of`. It is looked for when the list is seen.
     pub sessions: Vec<smooth_core::session::Session>,
     pub of: String,
+    /// Those that were taken off the list just now. They are gone once it is left.
+    pub dropped: Vec<u64>,
+    /// What is known of the answers that do not change any more.
+    pub laid: crate::views::chat::Laid,
+    /// What Claude waits for, and since when that can be seen.
+    waits: Option<String>,
+    pub since: Option<Instant>,
+    /// The last question, with the number of its answer and its folder. Only until that has gone well.
+    pub sent: Option<(u32, String, Waiting)>,
+    /// The newest words are out of sight.
+    pub away: bool,
     /// When the chat was closed by a click somewhere else.
     pub left: Option<Instant>,
 }
@@ -76,8 +92,38 @@ impl State {
     pub fn has_letter(&self) -> bool {
         !self.draft(Field::Chat).trim().is_empty() || !self.letter.with.is_empty()
     }
+    /// Claude waits for a permission. The field is gone meanwhile, and what is typed belongs nowhere.
+    pub fn may(&self) -> bool {
+        self.chat.asks.first().is_some_and(|a| a.question().is_none())
+    }
+    /// Whether a key may answer what Claude asks.
+    fn ready(&self) -> bool {
+        self.letter.since.is_some_and(|t| t.elapsed() >= SEEN)
+    }
+    /// The answer with that number, while nothing else has been written.
+    fn picked(&self, c: char) -> Option<String> {
+        let n = c.to_digit(10)?.checked_sub(1)? as usize;
+        let q = self.chat.asks.first()?.question()?;
+        q.options.get(n).filter(|_| self.ready() && self.answers() && self.draft(Field::Chat).is_empty()).cloned()
+    }
+    /// What can be asked once more, as its answer went wrong.
+    pub fn again(&self) -> Option<&Waiting> {
+        let c = &self.chat;
+        let (run, folder, w) = self.letter.sent.as_ref()?;
+        (!c.busy && *run == c.run && *folder == c.folder && c.now.turns.last().is_some_and(|t| t.by == By::Trouble)).then_some(w)
+    }
     /// Take note of a new question. Nobody can have written an answer before it was there.
     pub fn note_question(&mut self) {
+        let waits = self.chat.asks.first().map(|a| format!("{} {}", a.id(), a.picked()));
+        if waits != self.letter.waits {
+            (self.letter.waits, self.letter.since) = (waits, Some(Instant::now()));
+            // The field goes away, and what was being put together stays as it is. Its end is not heard any more.
+            if let Some(t) = self.drafts.get_mut(&Field::Chat).filter(|_| self.chat.asks.first().is_some_and(|a| a.question().is_none())) {
+                if let Some(p) = t.preedit.take() {
+                    t.commit_preedit(&p.text);
+                }
+            }
+        }
         let now = self.chat.asks.first().and_then(|a| Some(a.question()?.text.clone()));
         if now != self.letter.asked {
             self.letter.late = now.is_some() && self.has_letter();
@@ -126,10 +172,40 @@ impl App {
         self.dirty |= topic::EDIT;
     }
     pub fn ask_claude(&mut self, w: Waiting) {
+        self.drop_past();
         if self.st.chat.ask_with(&w.text, &w.with) {
             self.st.chat.now.at = util::now();
+            self.st.letter.sent = Some((self.st.chat.run, self.st.chat.folder.clone(), w.clone()));
             self.chat_begin(w.text, w.with);
         }
+    }
+
+    pub fn chat_turn(&mut self, to: Turned) {
+        let Some((n, slot)) = self.front() else { return };
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
+            let what = s.what.clone();
+            s.page.turned(cx, &what, to)
+        });
+        self.rests();
+    }
+    /// Ctrl+Enter allows what Claude wants to do. "Always" has no key.
+    pub fn allow_key(&mut self) -> bool {
+        if self.panel() != Some(&What::Chat) || self.st.letter.past || !self.st.may() {
+            return false;
+        }
+        if self.st.ready() {
+            self.act(Act::ChatAllow(smooth_core::chat::Word::Yes), self.keyboard());
+        }
+        true
+    }
+    /// A number chooses one of the answers.
+    pub fn pick_key(&mut self, c: char) -> bool {
+        if self.panel() != Some(&What::Chat) || self.st.letter.past {
+            return false;
+        }
+        let Some(p) = self.st.picked(c) else { return false };
+        self.act(Act::ChatPick(p), self.keyboard());
+        true
     }
 
     // What goes along.
@@ -146,6 +222,29 @@ impl App {
         self.st.letter.with.push(Carry { id, what: None, face: None });
         let link = self.link.clone();
         util::thread("attach", move || link.send(Msg::Attached(id, read(from))));
+    }
+    /// Text that is too much for the field, or would lose its lines there.
+    pub fn attach_words(&mut self, text: &str) {
+        self.carry(Extra::pasted(text));
+    }
+    fn carry(&mut self, what: Extra) {
+        if self.st.letter.with.len() >= MOST {
+            return self.full();
+        }
+        self.st.letter.last += 1;
+        let id = self.st.letter.last;
+        self.st.letter.with.push(Carry { id, what: Some(what), face: None });
+        self.dirty |= topic::VIEW;
+    }
+    /// What the last command in the terminal has written.
+    pub fn attach_output(&mut self) {
+        let Some(what) = self.st.term.as_ref().and_then(|t| t.output()) else { return };
+        self.set_field(Some(Field::Chat));
+        // Pressed twice it does not go along twice.
+        if self.st.letter.with.iter().any(|c| c.what.as_ref() == Some(&what)) {
+            return;
+        }
+        self.carry(what);
     }
     fn full(&mut self) {
         self.say(&format!("No more than {MOST} at a time"), "");
@@ -188,7 +287,16 @@ impl App {
 
     // The earlier conversations.
 
+    /// What was taken off the list does not come back.
+    pub fn drop_past(&mut self) {
+        let all = std::mem::take(&mut self.st.letter.dropped);
+        if !all.is_empty() {
+            all.into_iter().for_each(|id| self.st.chat.forget(id));
+            self.chat_changed();
+        }
+    }
     pub fn show_past(&mut self, on: bool) {
+        self.drop_past();
         self.st.letter.past = on && !self.st.chat.busy;
         if self.st.letter.past {
             self.look_for_sessions();
@@ -330,6 +438,66 @@ mod tests {
             assert!(matches!(&got[2].0, Extra::Picture { path, .. } if *path == all[2]) && got[2].1.is_some());
             std::fs::remove_dir_all(&dir).unwrap();
         });
+    }
+    #[test]
+    fn keys_answer_only_what_was_seen() {
+        let long_ago = || Instant::now().checked_sub(Duration::from_secs(5));
+        let mut st = state();
+        st.chat.ask("x");
+        st.chat.take(
+            1,
+            hear(r#"{"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"A?","options":[{"label":"One"},{"label":"Two"}]},{"question":"B?","options":[{"label":"Three"}]}]}}}"#)
+                .remove(0),
+        );
+        st.note_question();
+        assert!(!st.may() && st.picked('2').is_none(), "it has only just come");
+        st.letter.since = long_ago();
+        st.note_question();
+        assert_eq!(st.picked('2').as_deref(), Some("Two"));
+        assert!(['0', '3', 'a'].iter().all(|c| st.picked(*c).is_none()));
+        // Something else is being written.
+        st.drafts.insert(Field::Chat, TextBox::new("v"));
+        assert!(st.picked('2').is_none());
+        st.drafts.insert(Field::Chat, TextBox::default());
+        // The next question is a new one.
+        assert!(st.chat.pick("Two").is_none());
+        st.note_question();
+        assert!(st.picked('1').is_none());
+        st.chat.take(1, Said::Withdraw("a".into()));
+        st.chat.take(1, hear(r#"{"type":"control_request","request_id":"b","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"dir"}}}"#).remove(0));
+        st.drafts.insert(Field::Chat, TextBox::new("một "));
+        st.drafts.get_mut(&Field::Chat).unwrap().set_preedit("tiê", 3);
+        st.note_question();
+        assert!(st.may() && !st.ready() && st.picked('1').is_none());
+        assert!(st.draft(Field::Chat) == "một tiê" && !st.drafts[&Field::Chat].composing());
+    }
+    #[test]
+    fn what_went_wrong_can_be_asked_again() {
+        let mut st = state();
+        let w = Waiting { text: "One ".into(), with: vec![Extra::pasted("a\nb")], ..Default::default() };
+        let ask = |st: &mut State| {
+            assert!(st.chat.ask_with(&w.text, &w.with));
+            st.letter.sent = Some((st.chat.run, st.chat.folder.clone(), w.clone()));
+        };
+        ask(&mut st);
+        assert!(st.again().is_none(), "it is on its way");
+        st.chat.take(st.chat.run, Said::End(Some("No network".into())));
+        assert_eq!(st.again(), Some(&w));
+        st.chat.unask(&w.text);
+        assert!(st.chat.now.turns.is_empty());
+        ask(&mut st);
+        st.chat.take(st.chat.run, Said::Text("Half".into()));
+        st.chat.take(st.chat.run, Said::End(Some("No network".into())));
+        // What was said stays.
+        st.chat.unask(&w.text);
+        assert_eq!(st.chat.now.turns.len(), 2);
+        ask(&mut st);
+        st.chat.take(st.chat.run, Said::End(None));
+        assert!(st.again().is_none());
+        ask(&mut st);
+        st.chat.take(st.chat.run, Said::End(Some("x".into())));
+        st.chat.clear();
+        assert!(st.again().is_none(), "another conversation");
     }
     #[test]
     fn what_was_being_written_is_no_answer() {

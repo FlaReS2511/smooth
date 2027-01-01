@@ -289,7 +289,7 @@ impl Body {
         let was = self.seen.replace(now);
         let (kids, k, time) = (self.scroller.Children()?, cx.scale, cx.motion.content_in() * 2);
         // What moves or goes away does so at once.
-        let gone = was.is_some_and(|s| s.asks > now.asks || s.turns > now.turns || s.ticks != now.ticks || s != now && tail.is_none());
+        let gone = was.is_some_and(|s| s.asks > now.asks || s.turns > now.turns || s.ticks != now.ticks || s.folded != now.folded || s != now && tail.is_none());
         let mut spare = None;
         for f in std::mem::take(&mut self.fresh) {
             if gone || f.2 <= Instant::now() || f.0.stale() {
@@ -518,6 +518,14 @@ impl Live {
         }
         Ok(())
     }
+}
+
+/// Where a key takes a list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Turned {
+    Pages(f32),
+    Start,
+    End,
 }
 
 /// What a finger does to a list.
@@ -1328,6 +1336,21 @@ impl Page {
     fn list(&mut self, at: Option<(f32, f32)>) -> Option<&mut Body> {
         let day = self.day.as_mut().filter(|b| b.limit() > 0.0 && at.is_some_and(|(x, y)| b.area.contains(x, y)));
         day.or(self.body.as_mut()).filter(|b| b.limit() > 0.0)
+    }
+    /// Keys move the scrolled part.
+    pub fn turned(&mut self, cx: &Cx, w: &What, to: Turned) -> Result<()> {
+        let Some(b) = &mut self.body else { return Ok(()) };
+        let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
+        let to = match to {
+            Turned::Pages(n) => b.scroll + n * (b.area.h - 40.0).max(40.0),
+            Turned::Start => 0.0,
+            Turned::End => b.limit(),
+        };
+        b.go(cx, w, to, spring)
+    }
+    /// Whether the end of the scrolled part is out of sight.
+    pub fn away(&self) -> bool {
+        self.body.as_ref().is_some_and(|b| b.scroll + 60.0 < b.limit())
     }
     /// The same with a finger that came down at `at`.
     pub fn finger(&mut self, cx: &Cx, w: &What, at: Option<(f32, f32)>, does: Pull) -> Result<bool> {
